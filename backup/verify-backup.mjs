@@ -18,7 +18,6 @@
 
 import { createReadStream, existsSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { createGunzip, gunzipSync } from 'node:zlib';
-import { pipeline } from 'node:stream/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -333,6 +332,25 @@ export function verifyBackup(dir) {
  * drained even when `onChunk` records a tar error, so a later gzip error still
  * wins — matching `gunzipSync` before `walkTar` in the sync path.
  *
+ * AC-27: a valid member followed by zero bytes must be accepted, exactly as
+ * `gunzipSync` accepts it. Node's native inflater, once a member has ended,
+ * closes the output as soon as the next input byte is zero and ignores the rest
+ * of the file; the read side only sees that rule per chunk, so the gunzip is fed
+ * by hand and feeding stops the moment the engine stops consuming. `pipeline`
+ * cannot express that: it ends the gunzip itself on 'end' (the gunzip closes
+ * before the file has been fully read), and a chunk boundary that restarts
+ * member parsing would make the answer depend on where the read chunks fall.
+ * The file is still read to EOF after the stop, so a read error anywhere is
+ * still the failure `readFileSync` reports in the sync path.
+ *
+ * Not every zlib failure reaches a write callback: a chunk the engine accepts
+ * (a member followed by a non-zero byte, a truncated member) can leave the
+ * failure on the output stream alone, ending it with the error after the
+ * callback already ran with none. That rejection is returned here, so the
+ * message is exactly `gunzipSync`'s for the same bytes (AC-27), and it wins
+ * over anything `onChunk` recorded — the order the sync path gets from running
+ * the gunzip before the walker.
+ *
  * @param {string} file
  * @param {{highWaterMark?: number, chunkSize?: number}} opts
  * @param {(chunk: Buffer) => void} onChunk
@@ -341,14 +359,63 @@ export function verifyBackup(dir) {
 async function streamGzip(file, opts, onChunk) {
   const readOpts = opts.highWaterMark === undefined ? undefined : { highWaterMark: opts.highWaterMark };
   const gzipOpts = opts.chunkSize === undefined ? undefined : { highWaterMark: opts.chunkSize };
+  const gunzip = createGunzip(gzipOpts);
+  // Started before the reads, so the engine's output is consumed as it comes.
+  // Its rejection is captured, never swallowed: the gunzip reports some
+  // failures only by ending this output stream with them — the write callback
+  // of the chunk that triggered the error has already run with no error — so
+  // this reader, not the callback, is the engine's error channel. `onChunk`
+  // itself never throws (TarWalker records, it does not throw), so a rejection
+  // here is always the engine's.
+  let readerError = null;
+  const inflated = (async () => {
+    for await (const chunk of gunzip) onChunk(chunk);
+  })().catch(err => { readerError = err; });
   try {
-    await pipeline(
-      createReadStream(file, readOpts),
-      createGunzip(gzipOpts),
-      async source => { for await (const chunk of source) onChunk(chunk); },
-    );
+    let fed = 0;
+    let stopped = false;
+    for await (const chunk of createReadStream(file, readOpts)) {
+      // After the stop the file is still read to EOF — a read error anywhere is
+      // a failure, as `readFileSync` gives it in the sync path — but the
+      // remaining bytes are never fed to the engine again.
+      if (!stopped) {
+        fed += chunk.length;
+        await new Promise((resolve, reject) => {
+          // A failed write is not always reported to its own callback: it can
+          // be left uncalled (awaiting it alone would hang), so race the write
+          // against the gunzip's 'error' and drop the listener on either
+          // outcome. Where the callback does run with no error, the engine
+          // ends the output stream with the failure instead — `readerError`.
+          const onError = err => { gunzip.off('error', onError); reject(err); };
+          gunzip.on('error', onError);
+          try {
+            gunzip.write(chunk, err => {
+              gunzip.off('error', onError);
+              if (err) reject(err); else resolve();
+            });
+          } catch (err) {
+            gunzip.off('error', onError);
+            reject(err);
+          }
+        });
+        // `bytesWritten` is what the engine consumed: a callback fires after
+        // the whole chunk is consumed unless it stopped, so this decides the
+        // member-end-plus-zero rule synchronously, with no race against 'end'.
+        if (gunzip.bytesWritten < fed) stopped = true;
+      }
+    }
+    gunzip.end();
+    await inflated;
+    // A zlib failure the write callback could not report: the chunk that
+    // triggered it was accepted, so the engine ends the output stream with the
+    // error instead. This is what `gunzipSync` gives for the same file (AC-27),
+    // and it must win over anything `onChunk` recorded — as it did in the sync
+    // path, where the gunzip runs before the walker.
+    if (readerError) return readerError.message;
     return null;
   } catch (err) {
+    gunzip.destroy();
+    await inflated.catch(() => {});
     return err.message;
   }
 }
