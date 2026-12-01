@@ -18,9 +18,10 @@
 //
 // `--from-moodle <base-url>` fills the three platform endpoints from Moodle's own `/mod/lti/…`
 // paths under that base and takes the issuer to be that base without trailing slashes (Moodle's
-// issuer IS its wwwroot, sub-path included); `--issuer` overrides it for a Moodle behind a
-// different public host, and explicit endpoint flags override individual Moodle defaults
-// (each is validated: https, on the issuer's origin). The issuer is stored exactly as given.
+// issuer IS its wwwroot, sub-path included); `--issuer` is for a sub-path issuer on the same
+// host, and explicit endpoint flags override individual Moodle defaults (each is validated:
+// https, on the issuer's origin — the endpoints must share the issuer origin). The issuer is
+// stored exactly as given.
 //
 // It talks to the database directly (unlike `publish-release.mjs`, which goes through the API):
 // registrations have no write endpoint by design, and adding one would be a remote-write surface
@@ -75,14 +76,17 @@ sub-path included). The issuer is stored exactly as given — it must equal Mood
  */
 function parseArgs(argv) {
   const args = { dryRun: false };
-  const takesValue = {
-    '--issuer': 'issuer',
-    '--client-id': 'clientId',
-    '--auth-login-url': 'authLoginUrl',
-    '--auth-token-url': 'authTokenUrl',
-    '--jwks-uri': 'jwksUri',
-    '--from-moodle': 'fromMoodle',
-  };
+  // Barricade (cc-defensive-programming): argv is untrusted input, so the flag tables are a Map
+  // with own-keys only — a bare word like `constructor` must read as an unknown flag, not as an
+  // inherited property of a plain object.
+  const takesValue = new Map([
+    ['--issuer', 'issuer'],
+    ['--client-id', 'clientId'],
+    ['--auth-login-url', 'authLoginUrl'],
+    ['--auth-token-url', 'authTokenUrl'],
+    ['--jwks-uri', 'jwksUri'],
+    ['--from-moodle', 'fromMoodle'],
+  ]);
   // Every other value flag holds at most one value; a repeat names itself.
   const seen = new Set();
   const deploymentIds = [];
@@ -102,12 +106,14 @@ function parseArgs(argv) {
         throw new Error(`${flag} needs a value`);
       }
       // The one flag that may repeat — and each occurrence may itself carry a comma list
-      // (USAGE: `--deployment-id <id[,id]>`). Every id is kept, in the order given; an empty
-      // piece (`,` or `a,`) is dropped later by normaliseDeployments.
-      deploymentIds.push(...value.split(/[,\s]+/).filter(Boolean));
+      // (USAGE: `--deployment-id <id[,id]>`). Every id is kept, in the order given; empty
+      // pieces (`a,`) are dropped, but an occurrence yielding no id at all is refused.
+      const ids = value.split(/[,\s]+/).filter(Boolean);
+      if (ids.length === 0) throw new Error(`${flag} needs a non-empty id`);
+      deploymentIds.push(...ids);
       continue;
     }
-    const key = takesValue[flag];
+    const key = takesValue.get(flag);
     if (!key) throw new Error(`unknown flag: ${flag}`);
     if (seen.has(flag)) throw new Error(`repeated flag: ${flag}`);
     const value = inline !== undefined ? inline : argv[++i];
@@ -134,7 +140,8 @@ function parseArgs(argv) {
  * refused.
  */
 function fromMoodle(origin) {
-  const base = String(origin).replace(/\/+$/, '');
+  // P1g: a pasted base may carry surrounding spaces — trim before the endpoints are built.
+  const base = String(origin).trim().replace(/\/+$/, '');
   if (/[?#]/.test(base)) {
     throw new Error('--from-moodle base URL must not contain query or fragment');
   }
@@ -166,6 +173,36 @@ function registrationFromArgs(args) {
 }
 
 /**
+ * P1g (-39/-57): what saving over an existing row replaces. Ids and DB field names only —
+ * never a secret. An identical row gets the "already saved" line instead.
+ * @param {{deploymentIds?: string[] | string, authLoginUrl?: string, authTokenUrl?: string, jwksUri?: string}} before
+ * @param {{deploymentIds: string[], authLoginUrl: string, authTokenUrl: string, jwksUri: string}} registration
+ * @returns {string[]} output lines, each carrying its own newline
+ */
+function replacementNotice(before, registration) {
+  const oldIds = Array.isArray(before.deploymentIds)
+    ? before.deploymentIds
+    : String(before.deploymentIds || '').split(/[,\s]+/);
+  const newIds = registration.deploymentIds;
+  const missing = oldIds.filter(id => id && !newIds.includes(id));
+  const changed = [];
+  for (const [field, dbName] of [
+    ['authLoginUrl', 'auth_login_url'],
+    ['authTokenUrl', 'auth_token_url'],
+    ['jwksUri', 'jwks_uri'],
+  ]) {
+    if (before[field] !== undefined && before[field] !== registration[field]) changed.push(dbName);
+  }
+  if (missing.length === 0 && changed.length === 0 && oldIds.length === newIds.length) {
+    return ['Запис уже збережений без змін.\n'];
+  }
+  const lines = ['Запис для цього issuer і client_id вже існує і буде замінено.\n'];
+  if (missing.length > 0) lines.push(`deployment_id, яких більше немає: ${missing.join(', ')}\n`);
+  for (const dbName of changed) lines.push(`змінено: ${dbName}\n`);
+  return lines;
+}
+
+/**
  * Runs the command. `io` exists for the test: the real call takes the process streams.
  * `out`/`err` are WRITABLE STREAMS (`{write(string)}`); written text carries its own newlines.
  * @param {string[]} argv
@@ -193,14 +230,32 @@ async function main(argv, io = {}) {
     return 2;
   }
 
+  // P1g: the store exists before the dry-run branch, so a dry run can read the current row
+  // too (with no injected store it builds the real one, exactly as the save path does).
+  const store = io.store || createStore(pool);
+
+  // A re-run must never be silent: read the current row BEFORE any write, then say what the
+  // save replaces. A store without getRegistration (a test double) simply has no "before".
+  let before = null;
+  if (store.getRegistration) {
+    try {
+      before = await store.getRegistration(registration.issuer, registration.clientId);
+    } catch (checkError) {
+      if (!args.dryRun) throw checkError; // a real run keeps the failure path: nothing saved
+      err.write(`Не вдалося перевірити наявний запис: ${checkError.message}\n`);
+    }
+  }
+
   if (args.dryRun) {
     out.write(`${JSON.stringify({ dryRun: true, registration }, null, 2)}\n`);
     out.write('dry-run: would save registration\n');
     out.write('Нічого не записано. Приберіть --dry-run, щоб зберегти реєстрацію.\n');
+    // The notice comes after the JSON block and the would-save line; chunk 0 stays the JSON.
+    if (before) for (const line of replacementNotice(before, registration)) out.write(line);
     return 0;
   }
 
-  const store = io.store || createStore(pool);
+  if (before) for (const line of replacementNotice(before, registration)) out.write(line);
   await store.saveRegistration(registration);
   // The read-back is optional: an injected store may only record the write. Either way the
   // printed list is every deployment id, in the order given (AC-19).
