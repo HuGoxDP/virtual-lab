@@ -120,8 +120,12 @@ test('DW-1.4: --deployment-id a, stores ["a"]; --deployment-id= exits 2', async 
 
 test('DW-1.5: header comment no longer claims --issuer overrides for a different public host', () => {
   const scriptPath = path.join(__dirname, '..', '..', 'scripts', 'lti-add-registration.js');
-  // The header is wrapped prose: collapse line breaks before looking for the sentence.
-  const source = fs.readFileSync(scriptPath, 'utf8').replace(/\s+/g, ' ');
+  // The header is wrapped prose in // comments: strip the comment markers, then collapse
+  // line breaks before looking for the sentence.
+  const source = fs
+    .readFileSync(scriptPath, 'utf8')
+    .replace(/^[ \t]*\/\/[ \t]?/gm, '')
+    .replace(/\s+/g, ' ');
   assert.ok(
     !source.includes('overrides it for a Moodle behind a different public host'),
     'the misleading header comment must be gone',
