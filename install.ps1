@@ -27,9 +27,18 @@
         hex); assert length, charset and inequality before any write.
         Splice the two values in without touching any other byte
         (line endings, comments and a missing final newline survive).
-        Re-encode as UTF-8, restore the BOM if there was one, write a
-        temp file beside .env, then move it onto .env without ever
-        overwriting; always clean the temp file up.
+        Re-encode as UTF-8, restore the BOM if there was one, then:
+            create an EMPTY temp file beside .env;
+            remove its inherited ACEs and grant full control to exactly
+            three identities - the account running the installer, SYSTEM
+            and Administrators - so BUILTIN\Users (who would otherwise
+            inherit access from a folder such as C:\virtual-lab) cannot
+            read the new secrets;
+            verify the descriptor really is that narrow;
+            only then write the secret bytes into it, and move it onto
+            .env without ever overwriting (the temp file is cleaned up).
+        A failure in any of those steps fails closed with no .env and no
+        secret written (an empty temp file may be left behind).
     Read FRONTEND_PORT from .env (the last key line wins, dotenv style);
     warn if it is missing or not a port number, but never abort over it.
     If the environment sets FRONTEND_PORT to a valid port that differs
@@ -37,8 +46,8 @@
     with that URL - compose gives the environment precedence.
     For each secret key (DB_PASSWORD, ADMIN_TOKEN): if the process
     environment sets it to a non-empty value, print a NOTE naming the
-    key only (never the value) - compose uses the environment value
-    instead of the .env one.
+    key only (never the value) - the environment value overrides the
+    .env one, because compose gives the environment precedence.
     Run docker compose up -d --build, streaming its output to the console.
     If compose exits non-zero -> fail, KEEPING the new .env (the database
     volume may already be initialised with its password).
@@ -59,6 +68,24 @@ $ErrorActionPreference = 'Stop'
 
 function Fail([string]$msg) { Write-Host "FAILED: $msg"; exit 1 }
 function Step([string]$msg) { Write-Host "== $msg" }
+
+# One place for every native icacls call: the same 'Continue' locally
+# pattern as Invoke-Docker, because Windows PowerShell 5.1 turns a
+# native stderr line into a terminating NativeCommandError under 'Stop'
+# even when it is redirected (research 3). Only the exit code is a
+# verdict. The path is always the System32 copy: nothing on PATH can be
+# trusted to be icacls at all.
+function Invoke-Icacls {
+    param([string[]]$IcaclsArgs)
+    $icaclsExe = Join-Path $env:SystemRoot 'System32\icacls.exe'
+    $saved = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        & $icaclsExe @IcaclsArgs *> $null
+        return $LASTEXITCODE
+    }
+    finally { $ErrorActionPreference = $saved }
+}
 
 # One place for every native docker call: 'Continue' locally so a native
 # stderr line can never become a PowerShell exception; the exit code is
@@ -125,6 +152,55 @@ function Test-Port([string]$value) {
     if ($value -notmatch '^\d{1,5}$') { return $false }
     $number = [int]$value
     return ($number -ge 1 -and $number -le 65535)
+}
+
+# The only identities a freshly created .env may stay readable to
+# (AC-21), by SID: the account running the installer, SYSTEM, and the
+# built-in Administrators group. SIDs, never names: a Ukrainian or
+# German Windows names 'Administrators' differently, so names would
+# silently grant the wrong principals.
+$EnvAclSids = @(
+    [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    'S-1-5-18'
+    'S-1-5-32-544'
+)
+
+# Read back what icacls left on the file (defense in depth). The check
+# passes only when inheritance is off, every ACE is an explicit Allow, and
+# every SID is one of the three above. Anything else (a policy or an AV
+# that re-added an ACE) makes the caller fail closed.
+function Test-EnvAcl([string]$LiteralPath) {
+    $descriptor = Get-Acl -LiteralPath $LiteralPath
+    if (-not $descriptor.AreAccessRulesProtected) { return $false }
+    $rules = $descriptor.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])
+    foreach ($rule in $rules) {
+        if ($rule.AccessControlType -ne [System.Security.AccessControl.AccessControlType]::Allow) { return $false }
+        if ($EnvAclSids -notcontains $rule.IdentityReference.Value) { return $false }
+    }
+    return $true
+}
+
+# Lock a just-created .env down to those three identities and nothing
+# else: drop the inherited ACEs, then grant full control to each of them
+# (the user must keep editing .env - the document tells them to open it).
+# Returns '' on success, otherwise the reason for the failure message;
+# never throws, never prints anything.
+function Restrict-EnvAcl([string]$LiteralPath) {
+    $exitCode = Invoke-Icacls -IcaclsArgs @(
+        $LiteralPath
+        '/inheritance:r'
+        '/grant:r'
+        "*$($EnvAclSids[0]):(F)"
+        '*S-1-5-18:(F)'
+        '*S-1-5-32-544:(F)'
+    )
+    if ($exitCode -ne 0) { return "icacls exit $exitCode" }
+    $problem = ''
+    try {
+        if (Test-EnvAcl $LiteralPath) { $problem = '' } else { $problem = 'unexpected access entries' }
+    }
+    catch { $problem = 'unexpected access entries' }
+    return $problem
 }
 
 $root = $PSScriptRoot
@@ -210,11 +286,24 @@ try {
         $outBytes = (New-Object Text.UTF8Encoding($false)).GetBytes($text)
         if ($hasBom) { $outBytes = ([byte[]](0xEF, 0xBB, 0xBF)) + $outBytes }
 
-        # Temp file in the same directory (ignored by .env.*), then a
-        # non-overwriting move: .NET Framework File.Move refuses to
-        # overwrite, and the re-check covers a .env created meanwhile.
+        # Temp file in the same directory (ignored by .env.*). It is
+        # created EMPTY, locked down and only then filled with the
+        # secrets, so no secret ever sits in a file that still carries
+        # the folder's inherited ACL (D3). If the locking step fails the
+        # cleanup below still tries to remove the file, but a filesystem
+        # that denied the DACL change often denies the delete too - so
+        # it may strand an EMPTY file, never a secret-bearing one. The
+        # final move is non-overwriting (.NET Framework File.Move
+        # refuses to overwrite) and the re-check covers a .env created
+        # meanwhile.
         $tmpPath = Join-Path $root ('.env.install-' + [Guid]::NewGuid().ToString('N') + '.tmp')
         try {
+            [IO.File]::WriteAllBytes($tmpPath, [byte[]]@())
+            $aclProblem = Restrict-EnvAcl $tmpPath
+            if ($aclProblem -ne '') {
+                # Fail closed before any secret is written.
+                Fail "could not restrict access to the new .env to the current user, SYSTEM and Administrators ($aclProblem); no .env was created"
+            }
             [IO.File]::WriteAllBytes($tmpPath, $outBytes)
             if (Test-Path -LiteralPath $envPath) {
                 Fail '.env appeared while install was running; it was not overwritten'
@@ -260,7 +349,7 @@ try {
     foreach ($key in 'DB_PASSWORD', 'ADMIN_TOKEN') {
         $envValue = [Environment]::GetEnvironmentVariable($key)
         if (-not [string]::IsNullOrEmpty($envValue)) {
-            Write-Host "NOTE: $key is set in the environment; compose uses it instead of the .env value."
+            Write-Host "NOTE: $key is set in the environment; compose uses it instead of the .env value. The environment value overrides .env."
         }
     }
 
