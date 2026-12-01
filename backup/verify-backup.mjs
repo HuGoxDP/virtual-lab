@@ -367,10 +367,10 @@ async function streamGzip(file, opts, onChunk) {
   // this reader, not the callback, is the engine's error channel. `onChunk`
   // itself never throws (TarWalker records, it does not throw), so a rejection
   // here is always the engine's.
-  let readerError = null;
+  let readerErr;
   const inflated = (async () => {
-    for await (const chunk of gunzip) onChunk(chunk);
-  })().catch(err => { readerError = err; });
+    for await (const c of gunzip) onChunk(c);
+  })().catch(e => { readerErr = e; });
   try {
     let fed = 0;
     let stopped = false;
@@ -385,7 +385,7 @@ async function streamGzip(file, opts, onChunk) {
           // be left uncalled (awaiting it alone would hang), so race the write
           // against the gunzip's 'error' and drop the listener on either
           // outcome. Where the callback does run with no error, the engine
-          // ends the output stream with the failure instead — `readerError`.
+          // ends the output stream with the failure instead — `readerErr`.
           const onError = err => { gunzip.off('error', onError); reject(err); };
           gunzip.on('error', onError);
           try {
@@ -411,7 +411,7 @@ async function streamGzip(file, opts, onChunk) {
     // error instead. This is what `gunzipSync` gives for the same file (AC-27),
     // and it must win over anything `onChunk` recorded — as it did in the sync
     // path, where the gunzip runs before the walker.
-    if (readerError) return readerError.message;
+    if (readerErr) return readerErr.message;
     return null;
   } catch (err) {
     gunzip.destroy();
