@@ -332,8 +332,14 @@ export function judgeHttps(probes, { httpsBaseUrl }) {
  * HO1d D3: an abortable inter-attempt sleep. The injected `sleep` still runs
  * (tests count it), but an abort resolves the wait at once instead of holding
  * it for the rest of the second — or, in the runner, the whole health timeout.
- * The listener is removed on BOTH exits: the per-second loop must not
- * accumulate listeners on the signal.
+ * HO1j D1: a `sleep` that rejects (or throws synchronously) is no longer
+ * swallowed into a resolve: the SAME error object reaches the caller, so an
+ * injected failure ends the run `failed: 'exception: …'` with the normal
+ * teardown, exactly as it already does without a signal. The listener is still
+ * added BEFORE `sleep()` runs — the order that keeps "abort → `interrupted`"
+ * true when a sleep rejects on the very signal that aborted it — and it is
+ * removed on every exit, a synchronous throw included, exactly once: the
+ * per-second loop must not accumulate listeners on the signal.
  *
  * @param {(ms: number) => Promise<void>} sleep the injected sleep
  * @param {number} ms
@@ -343,10 +349,30 @@ export function judgeHttps(probes, { httpsBaseUrl }) {
 function sleepInterruptible(sleep, ms, signal) {
   if (!signal) return sleep(ms);
   if (signal.aborted) return Promise.resolve();
-  return new Promise(resolve => {
-    const finish = () => { signal.removeEventListener('abort', finish); resolve(); };
-    signal.addEventListener('abort', finish, { once: true });
-    Promise.resolve(sleep(ms)).then(finish, finish);
+  return new Promise((resolve, reject) => {
+    // One settle for every exit. The guard makes the removal idempotent: an
+    // abort that resolves the wait first leaves a later rejection — or a later
+    // fulfilment — a handled no-op, never an unhandled rejection.
+    let settled = false;
+    const settle = (err, failed) => {
+      if (settled) return;
+      settled = true;
+      signal.removeEventListener('abort', onAbort);
+      if (failed) reject(err); else resolve();
+    };
+    // Zero arguments on purpose: the abort Event is never read as an error —
+    // an abort must resolve the wait, and `err` decides nothing on this path.
+    const onAbort = () => settle(undefined, false);
+    signal.addEventListener('abort', onAbort, { once: true });
+    let sleeping;
+    try {
+      sleeping = Promise.resolve(sleep(ms));
+    } catch (err) {
+      // A synchronous throw must reject, not leak the listener.
+      settle(err, true);
+      return;
+    }
+    sleeping.then(() => settle(undefined, false), err => settle(err, true));
   });
 }
 
@@ -453,6 +479,26 @@ export function manualTeardownCommand({ https = false, editor = false, cloneDir 
 }
 
 /**
+ * HO1j D3: what a second Ctrl+C prints. Until `up` has run nothing of the
+ * stack exists — only the temp clone the runner made — so the message names
+ * the folder the admin must delete: the mkdtemp dir (`workdir`), whose child
+ * `app` is the clone. HO1d set the target only on the `up` child, so a second
+ * Ctrl+C between the clone and `up` printed nothing and left a temp dir the
+ * admin never learned about. Once `up` has run, containers may survive, and
+ * the message is exactly today's manual teardown command — the same overlays
+ * (https, editor) the `up` carried, so `down -v` covers what was started.
+ * Pure: the CLI evaluates it at the moment of the second signal, which may be
+ * mid-teardown, so it must not touch the filesystem itself.
+ *
+ * @param {{cloneDir: string, upStarted?: boolean, https?: boolean, editor?: boolean}} opts
+ * @returns {string} one line: the folder to delete before `up`, the teardown command after it
+ */
+export function interruptMessage({ cloneDir, upStarted = false, https = false, editor = false }) {
+  if (upStarted) return manualTeardownCommand({ https, editor, cloneDir });
+  return `nothing was started; delete the temporary folder ${path.dirname(cloneDir)} (the clone is ${cloneDir})`;
+}
+
+/**
  * HO1d D4: the CLI's Ctrl+C wiring, testable with a fake process
  * (EventEmitter). First signal: abort the controller and print one line — the
  * check then takes its normal teardown path. Second signal: interrupt the
@@ -545,6 +591,34 @@ export function runCommand(cmd, args, opts = {}) {
 export function why(res) {
   const tail = ((res.stderr ?? '').trim() || (res.stdout ?? '').trim()).slice(-200);
   return [res.error?.message, tail].filter(Boolean).join(' | ');
+}
+
+/**
+ * HO1j D6 (HO1b3): the tail the failed in-container verify child actually
+ * printed. `why()` prefers stderr, but a chatty compose writes its progress
+ * line ("Container … Running") there while the verifier writes the reason
+ * ("FAIL …", "not verified: …") to stdout, so the step used to report
+ * compose's line instead of the verifier's. This joins the last non-empty
+ * lines of both streams with ` | `, plus `error.message` when present, and
+ * falls back to `why()` when both are empty (then the exit status or signal is
+ * the answer). Capped at 300 characters, keeping the end of stdout — the
+ * `not verified:` line — when it must cut, so stdout is placed last. The
+ * verifier prints file names only, so no secret can reach this string. Used
+ * only for the verify child; every other step keeps `why()`.
+ *
+ * @param {{status?: number|null, stdout?: string, stderr?: string, error?: Error}} res
+ * @returns {string}
+ */
+function childTail(res) {
+  const lines = s => String(s ?? '').split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+  const out = lines(res.stdout);
+  const err = lines(res.stderr);
+  if (out.length === 0 && err.length === 0) return why(res);
+  const parts = [];
+  if (res.error?.message) parts.push(res.error.message);
+  parts.push(...err);
+  parts.push(...out);
+  return parts.join(' | ').slice(-300);
 }
 
 /**
@@ -891,7 +965,8 @@ export async function runCheck({
       if (verifyInContainer) {
         const child = exec('docker', containerVerifyArgs(backupDir, { https }), { cwd: cloneDir, timeout: 10 * 60_000, env: dockerEnv });
         if (child.status !== 0) {
-          step('backup', false, why(child));
+          // HO1j D6: the verifier's own words, not compose's progress line.
+          step('backup', false, childTail(child));
           // AC-12: an abort observed during the child is the interruption, not
           // a backup failure — the same rule as `up`.
           if (await checkpoint()) { result = interrupted(); break run; }
@@ -1009,22 +1084,44 @@ if (isMain) {
   // HO1d D4: Ctrl+C wiring — first signal aborts and the check tears down
   // normally; the second interrupts the current docker command (possibly the
   // teardown) and exits 130 once the teardown has finished, printing the manual command.
-  // `command()` answers null until the clone exists (nothing to tear down).
+  // HO1j D4: the target exists from the moment the CLONE DIR does — the `git`
+  // wrapper below sets it before the clone child runs, so a second Ctrl+C
+  // between the clone and `up` names the temp folder instead of printing
+  // nothing. Only the `exec` wrapper flips `upStarted`, before the `up` child:
+  // that is the first child that can leave containers behind, and the printed
+  // line must then be the teardown command, not a folder that no longer
+  // matters. Before `up` the filesystem is read for one thing only — a temp
+  // dir the (synchronous) teardown already removed must not be named, so the
+  // admin is not told to delete something that is gone (fact 7); after `up`
+  // the manual command prints unconditionally, as it always has.
   const controller = new AbortController();
   let teardownTarget = null;
   installSignalHandlers(process, controller, {
-    command: () => (teardownTarget ? manualTeardownCommand({ https: opts.https, editor: opts.editor, cloneDir: teardownTarget.cloneDir }) : null),
+    command: () => {
+      if (!teardownTarget) return null;
+      if (!teardownTarget.upStarted && !existsSync(path.dirname(teardownTarget.cloneDir))) return null;
+      return interruptMessage({ cloneDir: teardownTarget.cloneDir, upStarted: teardownTarget.upStarted, https: opts.https, editor: opts.editor });
+    },
   });
   const result = await runCheck({
     ref: opts.ref, source: opts.source ?? REPO_ROOT, port: opts.port, https: opts.https, lock: opts.lock, keep: opts.keep,
     editor: opts.editor, editorSource: opts.editorSource,
     verifyInContainer: opts.verifyInContainer === true,
     signal: controller.signal,
-    // The clone dir becomes known before `up` runs (the first child that can
-    // leave containers behind), so a second Ctrl+C from then on can name the
-    // exact cleanup command even mid-teardown.
+    // HO1j D4: the clone target is set BEFORE the clone child runs, not when
+    // the clone step ends — a second Ctrl+C during the clone names the temp
+    // dir. The target is the clone's own argument, the last one on the line.
+    git: (cmd, args, childOpts) => {
+      if (cmd === 'git' && args[0] === 'clone') teardownTarget = { cloneDir: args[args.length - 1], upStarted: false };
+      return runCommand(cmd, args, childOpts);
+    },
+    // `up` is the first child that can leave containers behind, so `upStarted`
+    // flips before it runs — with its cwd the clone dir the manual command
+    // must `cd` into. Every other docker child (teardown included) leaves the
+    // target as it is: a second Ctrl+C during teardown still prints the same
+    // command, which is what the admin needs mid-teardown.
     exec: (cmd, args, childOpts) => {
-      if (cmd === 'docker' && args.includes('up') && childOpts?.cwd) teardownTarget = { cloneDir: childOpts.cwd };
+      if (cmd === 'docker' && args.includes('up') && childOpts?.cwd) teardownTarget = { cloneDir: childOpts.cwd, upStarted: true };
       return runCommand(cmd, args, childOpts);
     },
   });
