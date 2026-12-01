@@ -594,6 +594,34 @@ export function why(res) {
 }
 
 /**
+ * HO1j D6 (HO1b3): the tail the failed in-container verify child actually
+ * printed. `why()` prefers stderr, but a chatty compose writes its progress
+ * line ("Container … Running") there while the verifier writes the reason
+ * ("FAIL …", "not verified: …") to stdout, so the step used to report
+ * compose's line instead of the verifier's. This joins the last non-empty
+ * lines of both streams with ` | `, plus `error.message` when present, and
+ * falls back to `why()` when both are empty (then the exit status or signal is
+ * the answer). Capped at 300 characters, keeping the end of stdout — the
+ * `not verified:` line — when it must cut, so stdout is placed last. The
+ * verifier prints file names only, so no secret can reach this string. Used
+ * only for the verify child; every other step keeps `why()`.
+ *
+ * @param {{status?: number|null, stdout?: string, stderr?: string, error?: Error}} res
+ * @returns {string}
+ */
+function childTail(res) {
+  const lines = s => String(s ?? '').split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+  const out = lines(res.stdout);
+  const err = lines(res.stderr);
+  if (out.length === 0 && err.length === 0) return why(res);
+  const parts = [];
+  if (res.error?.message) parts.push(res.error.message);
+  parts.push(...err);
+  parts.push(...out);
+  return parts.join(' | ').slice(-300);
+}
+
+/**
  * One probe answer with status, headers and parsed body. Redirects are never
  * followed (the redirect itself is what the https step judges) and the stack's
  * self-signed certificate is accepted — this probes a throwaway local stack,
@@ -937,7 +965,8 @@ export async function runCheck({
       if (verifyInContainer) {
         const child = exec('docker', containerVerifyArgs(backupDir, { https }), { cwd: cloneDir, timeout: 10 * 60_000, env: dockerEnv });
         if (child.status !== 0) {
-          step('backup', false, why(child));
+          // HO1j D6: the verifier's own words, not compose's progress line.
+          step('backup', false, childTail(child));
           // AC-12: an abort observed during the child is the interruption, not
           // a backup failure — the same rule as `up`.
           if (await checkpoint()) { result = interrupted(); break run; }

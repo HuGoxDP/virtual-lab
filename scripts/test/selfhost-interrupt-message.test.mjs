@@ -28,7 +28,7 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { gzipSync } from 'node:zlib';
 
-import { interruptMessage, manualTeardownCommand, runCheck, waitHealthy } from '../selfhost-check.mjs';
+import { COMPOSE_INTERPOLATED, interruptMessage, manualTeardownCommand, runCheck, waitHealthy, why } from '../selfhost-check.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.join(HERE, '..', '..');
@@ -387,5 +387,86 @@ test('DW-1.5 abort + non-zero child in the backup run, the restore child, npm ci
       // Snapshot before cleanup: the temp dir is gone when the run returns.
       assert.deepEqual(readdirSync(h.tmpRoot), [], `${label}: the temp dir is gone`);
     } finally { h.cleanup(); }
+  }
+});
+// ─── DW-2.1–DW-2.4 (AC-17, HO1b3): the failed verify child's own words ───
+// The runCheck harness above is used as-is (copied, never imported): only the
+// `override` seam and a wrapping `exec` feed it the verifier's streams.
+
+test('DW-2.1 a chatty compose: the failed in-container verify detail names the reason, not the progress line; teardown ran', async () => {
+  const chatty = { status: 1, stdout: 'FAIL volumes\nnot verified: X\n', stderr: ' Container VLCheckDatabase  Running\n' };
+  const h = harness({ override: line => (line.includes('verify-backup.mjs') ? chatty : null) });
+  try {
+    const run = await runCheck({
+      lock: h.lock, tmpRoot: h.tmpRoot, exec: h.exec, git: h.exec, log: h.log, sleep: async () => {},
+      probe: h.probe, verifyInContainer: true,
+    });
+    assert.equal(run.failed, 'backup');
+    const backup = run.steps.find(s => s.name === 'backup');
+    assert.equal(backup.ok, false);
+    assert.ok(backup.detail.includes('not verified: X'), `detail must name the verifier's reason: ${backup.detail}`);
+    // The reason comes LAST: even with a chatty compose, the verifier's
+    // "not verified:" line is the tail of the detail, not its head.
+    assert.equal(backup.detail.endsWith('not verified: X'), true, `the reason must be the detail's tail, not compose's progress line: ${backup.detail}`);
+    assert.equal(h.seen.filter(l => l.startsWith('docker update') || l.includes('down -v')).length, 2, 'both teardown commands run');
+    assert.deepEqual(readdirSync(h.tmpRoot), [], 'the temp dir is gone');
+  } finally { h.cleanup(); }
+});
+
+test('DW-2.2 the detail is the stderr tail when stdout is empty, why() when both are empty, and error.message when set', async () => {
+  const cases = [
+    ['stderr only', { status: 1, stdout: '', stderr: 'Container VLCheckDatabase  Stopped\n' }, (d) => d.includes('Container VLCheckDatabase  Stopped')],
+    ['both empty', { status: 2, stdout: '', stderr: '' }, (d, res) => d === why(res)],
+    ['spawn error', { status: null, stdout: '', stderr: '', error: new Error('spawn docker ENOENT') }, (d) => d.includes('spawn docker ENOENT')],
+    ['error plus output', { status: 1, stdout: 'not verified: Y\n', stderr: '', error: new Error('timed out') }, (d) => d.includes('timed out') && d.includes('not verified: Y')],
+  ];
+  for (const [label, child, check] of cases) {
+    const h = harness({ override: line => (line.includes('verify-backup.mjs') ? child : null) });
+    try {
+      const run = await runCheck({
+        lock: h.lock, tmpRoot: h.tmpRoot, exec: h.exec, git: h.exec, log: h.log, sleep: async () => {},
+        probe: h.probe, verifyInContainer: true,
+      });
+      assert.equal(run.failed, 'backup', label);
+      const detail = run.steps.find(s => s.name === 'backup').detail;
+      assert.ok(check(detail, child), `${label}: detail=${JSON.stringify(detail)}`);
+    } finally { h.cleanup(); }
+  }
+});
+
+test('DW-2.3 a 10 000-character stdout is capped at 300 characters and keeps the not verified line', async () => {
+  const child = { status: 1, stdout: `${'x'.repeat(10_000)}\nnot verified: X\n`, stderr: ' Container VLCheckDatabase  Running\n' };
+  const h = harness({ override: line => (line.includes('verify-backup.mjs') ? child : null) });
+  try {
+    const run = await runCheck({
+      lock: h.lock, tmpRoot: h.tmpRoot, exec: h.exec, git: h.exec, log: h.log, sleep: async () => {},
+      probe: h.probe, verifyInContainer: true,
+    });
+    const detail = run.steps.find(s => s.name === 'backup').detail;
+    assert.ok(detail.length <= 300, `detail capped at 300, got ${detail.length}`);
+    assert.ok(detail.includes('not verified: X'), `the cap keeps the end of stdout: ${detail.slice(-60)}`);
+  } finally { h.cleanup(); }
+});
+
+test('DW-2.4 the verify child env is an object with PATH (any case) and none of the COMPOSE_INTERPOLATED names (fact 11)', async () => {
+  const saved = {};
+  for (const name of COMPOSE_INTERPOLATED) { saved[name] = process.env[name]; process.env[name] = 'host-value'; }
+  let verifyOpts = null;
+  const h = harness({});
+  try {
+    const exec = (cmd, args, opts = {}) => {
+      if ([cmd, ...args].join(' ').includes('verify-backup.mjs')) verifyOpts = opts;
+      return h.exec(cmd, args, opts);
+    };
+    await runCheck({
+      lock: h.lock, tmpRoot: h.tmpRoot, exec, git: h.exec, log: h.log, sleep: async () => {},
+      probe: h.probe, verifyInContainer: true,
+    });
+    assert.ok(verifyOpts && typeof verifyOpts.env === 'object' && verifyOpts.env !== null, 'env must be an object');
+    assert.ok(Object.keys(verifyOpts.env).some(k => k.toUpperCase() === 'PATH'), 'PATH (any case) is present');
+    for (const name of COMPOSE_INTERPOLATED) assert.equal(name in verifyOpts.env, false, `${name} must be scrubbed`);
+  } finally {
+    for (const name of COMPOSE_INTERPOLATED) { if (saved[name] === undefined) delete process.env[name]; else process.env[name] = saved[name]; }
+    h.cleanup();
   }
 });
