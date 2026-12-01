@@ -7,8 +7,8 @@
 // run). DW-2.3 guards the scope: every hunk this branch adds to
 // docs/self-host.md must lie inside that subsection.
 // Pattern: install-windows-doc.test.mjs - fs reads + node:test, section
-// slicing; DW-2.3 shells out to git and returns early when there is no git or
-// no ms branch to measure against. No Docker, no powershell: the windows
+// slicing; DW-2.3 shells out to git and returns early when this task's pinned
+// commits are absent from the checkout. No Docker, no powershell: the windows
 // pins run on every host.
 
 import assert from 'node:assert/strict';
@@ -23,7 +23,16 @@ const DOC_PATH = path.join(ROOT, 'docs', 'self-host.md');
 const DOC = readFileSync(DOC_PATH, 'utf8').replace(/\r\n/g, '\n');
 const NEW_HEADING = '### Windows: встановлення однією командою (install.cmd)';
 const NEXT_HEADING = '### Перший модератор';
-const BASE_REFS = ['origin/ms/2', 'origin/ms/1'];
+// DW-2.3 scope: HO1i's own commits only, pinned by sha (Phase 1 = 1683c59,
+// Phase 2 = fef948c). The assertion's intent is that THIS task's doc change
+// touches only the Windows subsection; measuring merge-base..HEAD would also
+// count hunks of any other branch co-landed with this one that edits
+// docs/self-host.md (e.g. P1g's LTI section, which legitimately lies outside
+// the subsection). Alone on the branch both ranges coincide; in a batch
+// merge they do not, so the range is pinned to this task's own commits.
+const OWN_FIRST = '1683c59'; // HO1i Phase 1
+const OWN_LAST = 'fef948c'; // HO1i Phase 2
+const OWN_RANGE = `${OWN_FIRST}^..${OWN_LAST}`;
 
 /** The body of one `## <title…>` section, up to the next `## ` heading. */
 function slice(doc, title) {
@@ -130,28 +139,25 @@ function lineOf(offset) {
   return DOC.slice(0, offset).split('\n').length;
 }
 
-/** The branch point this branch's doc diff is measured against: the merge
- * base of HEAD with origin/ms/2 (falling back to origin/ms/1 for a base-era
- * checkout) — i.e. the `origin/ms/1...` triple-dot base of the plan, so that
- * commits landed on ms/2 after the branch point (they may touch this doc
- * outside the Windows subsection) do not leak into the diff. `null` when
- * neither ref exists or HEAD is unrelated (a sandbox without the ms branches). */
-function baseRef() {
-  for (const ref of BASE_REFS) {
-    const probe = spawnSync('git', ['rev-parse', '--verify', '--quiet', `${ref}^{commit}`], {
+/** The pinned range of this task's own commits, or `null` when those shas are
+ * absent (a sandbox without the full history): nothing to range-check then.
+ * Pinning the range — rather than merge-base..HEAD — keeps the check on this
+ * task's doc change when another branch that also edits docs/self-host.md is
+ * co-landed with it in a batch merge. */
+function ownRange() {
+  for (const sha of [OWN_FIRST, OWN_LAST]) {
+    const probe = spawnSync('git', ['rev-parse', '--verify', '--quiet', `${sha}^{commit}`], {
       cwd: ROOT,
       encoding: 'utf8',
     });
-    if (probe.status !== 0) continue;
-    const mb = spawnSync('git', ['merge-base', 'HEAD', ref], { cwd: ROOT, encoding: 'utf8' });
-    if (mb.status === 0 && mb.stdout.trim()) return mb.stdout.trim();
+    if (probe.status !== 0) return null;
   }
-  return null;
+  return OWN_RANGE;
 }
 
 test('self-host doc: every hunk of the branch diff lies inside the Windows subsection', () => {
-  const base = baseRef();
-  if (base === null) return; // no ms branch in this checkout: nothing to range-check
+  const range = ownRange();
+  if (range === null) return; // this task's commits are absent: nothing to range-check
 
   const startOffset = DOC.indexOf(NEW_HEADING);
   const endOffset = DOC.indexOf(NEXT_HEADING, startOffset);
@@ -159,11 +165,11 @@ test('self-host doc: every hunk of the branch diff lies inside the Windows subse
   const startLine = lineOf(startOffset);
   const endLine = lineOf(endOffset);
 
-  const diff = spawnSync('git', ['diff', '-U0', base, '--', 'docs/self-host.md'], {
+  const diff = spawnSync('git', ['diff', '-U0', range, '--', 'docs/self-host.md'], {
     cwd: ROOT,
     encoding: 'utf8',
   });
-  assert.equal(diff.status, 0, `git diff ${base} must succeed:\n${diff.stderr}`);
+  assert.equal(diff.status, 0, `git diff ${range} must succeed:\n${diff.stderr}`);
 
   let hunks = 0;
   for (const line of diff.stdout.split('\n')) {
