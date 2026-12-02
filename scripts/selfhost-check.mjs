@@ -158,36 +158,44 @@ export function generateSecrets() {
 /**
  * True when nothing is listening on that port. Binds and immediately releases:
  * the check only needs to know the port is free *now*, before it hands it to
- * Docker.
+ * Docker. HO1l D9 (-37, -50): a transient holder (another gate run, a kept
+ * stack) may free the port within a few hundred ms; retry with jitter so the
+ * check does not fail on a momentary collision.
  *
  * @param {number} port
+ * @param {{attempts?: number, delayMs?: number, sleep?: (ms: number) => Promise<void>}} [opts]
  * @returns {Promise<boolean>}
  */
-export async function portFree(port) {
-  // D9: free only when all three addresses bind and release. Any real bind
-  // error means busy; EAFNOSUPPORT / EADDRNOTAVAIL on :: means no IPv6.
-  const addresses = ['127.0.0.1', '0.0.0.0', '::'];
-  for (const address of addresses) {
-    const free = await new Promise((resolve) => {
-      const server = createServer();
-      server.once('error', (err) => {
-        if (address === '::' && (err.code === 'EAFNOSUPPORT' || err.code === 'EADDRNOTAVAIL')) resolve(true);
-        else resolve(false);
+export async function portFree(port, { attempts = 3, delayMs = 100, sleep = ms => new Promise(r => setTimeout(r, ms)) } = {}) {
+  // HO1l D9 (-37, -50): retry a busy answer up to `attempts` total, with a
+  // jittered delay, so a transient holder (another worktree's gate, a kept
+  // stack) does not turn the runCheck tests red. The probe body is unchanged;
+  // only the retry wrapper is new.
+  const probeOnce = async () => {
+    const addresses = ['127.0.0.1', '0.0.0.0', '::'];
+    for (const address of addresses) {
+      const free = await new Promise((resolve) => {
+        const server = createServer();
+        server.once('error', (err) => {
+          if (address === '::' && (err.code === 'EAFNOSUPPORT' || err.code === 'EADDRNOTAVAIL')) resolve(true);
+          else resolve(false);
+        });
+        server.once('listening', () => server.close(() => resolve(true)));
+        try {
+          server.listen({ port, host: address, ipv6Only: true });
+        } catch {
+          resolve(false);
+        }
       });
-      server.once('listening', () => server.close(() => resolve(true)));
-      // A rejected port (or any synchronous listen failure) is not free.
-      // Use the single-options form: in listen(port, host, options) the third
-      // positional argument is `backlog`, so ipv6Only would be ignored and the
-      // '::' probe could bind alongside an IPv6-only holder on the same port.
-      try {
-        server.listen({ port, host: address, ipv6Only: true });
-      } catch {
-        resolve(false);
-      }
-    });
-    if (!free) return false;
+      if (!free) return false;
+    }
+    return true;
+  };
+  for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    if (await probeOnce()) return true;
+    if (attempt < attempts) await sleep(delayMs + Math.floor(Math.random() * delayMs));
   }
-  return true;
+  return false;
 }
 /**
  * Every variable the compose files interpolate (`${…}` in docker-compose.yml
