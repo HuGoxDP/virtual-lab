@@ -105,16 +105,36 @@ export class TarWalker {
         return;
       }
 
-      // The size is octal in 12 bytes; NUL and space terminate it.
-      const sizeField = header.subarray(124, 136).toString('latin1').replace(/[\0 ]+$/, '');
-      if (!/^[0-7]*$/.test(sizeField)) {
-        this.error = `size field is not octal at byte ${offset}`;
-        return;
-      }
-      const size = parseInt(sizeField || '0', 8);
-      if (!Number.isFinite(size)) {
-        this.error = `size field is not a number at byte ${offset}`;
-        return;
+      // The size is octal in 12 bytes; NUL and space terminate it. GNU tar
+      // writes members of 8 GiB and more in base 256 instead: the field's
+      // first byte carries bit 0x80 and the eleven that follow are a
+      // big-endian number. 0xff marks a negative size, which no member has;
+      // beyond Number.MAX_SAFE_INTEGER the padding math below is no longer
+      // exact, so the field is named as too large instead of mis-walked.
+      let size;
+      if (header[124] & 0x80) {
+        if (header[124] === 0xff) {
+          this.error = `size field is negative at byte ${offset}`;
+          return;
+        }
+        let big = BigInt(header[124] & 0x7f);
+        for (let i = 125; i < 136; i += 1) big = (big << 8n) | BigInt(header[i]);
+        if (big > BigInt(Number.MAX_SAFE_INTEGER)) {
+          this.error = `size field is too large at byte ${offset}`;
+          return;
+        }
+        size = Number(big);
+      } else {
+        const sizeField = header.subarray(124, 136).toString('latin1').replace(/[\0 ]+$/, '');
+        if (!/^[0-7]*$/.test(sizeField)) {
+          this.error = `size field is not octal at byte ${offset}`;
+          return;
+        }
+        size = parseInt(sizeField || '0', 8);
+        if (!Number.isFinite(size)) {
+          this.error = `size field is not a number at byte ${offset}`;
+          return;
+        }
       }
 
       const padded = Math.ceil(size / BLOCK) * BLOCK;

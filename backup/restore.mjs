@@ -31,6 +31,18 @@ const shellQuote = (name) => /^[A-Za-z0-9_./:@%+=-]+$/.test(name)
     ? name
     : `'${name.replace(/'/g, "'\\''")}'`;
 
+// The marker a verified backup holds: the verifier's writeFileSync leaves a
+// zero-byte *file*. The gate below must match that shape exactly — a
+// directory named `verified` (which the verifier's marker write would itself
+// refuse) is not a backup the read-back proved, so it is not a restore target.
+const isFile = (p) => {
+    try {
+        return statSync(p).isFile();
+    } catch {
+        return false;
+    }
+};
+
 const BACKUP_DIR = env("BACKUP_DIR", "/backups");
 const DB = {
     host: env("DB_HOST", "database"),
@@ -57,14 +69,26 @@ if (!existsSync(dir)) {
 // without the `verified` marker was never proven readable, and restoring one
 // would trade an outage for data loss. Refused before anything is read or
 // spawned, dry run included — the marker name is duplicated here so the gate
-// stays a plain existence check, with no import just to read a constant.
-// The hint leads with the in-image command: /backups is the compose mount
-// path even when BACKUP_DIR elsewhere points at a host folder; the host
-// alternative names that folder instead, never a container path.
-if (!existsSync(join(dir, "verified"))) {
-    console.error(`restore: ${name} has no 'verified' marker — an unverified backup is not a restore target`);
+// stays a plain stat, with no import just to read a constant. The marker the
+// verifier writes is a zero-byte file; a directory that only shares the name
+// passes an existence check but is not what the read-back produced, so the
+// gate is a regular-file check. The hint leads with the in-image command:
+// /backups is the compose mount path even when BACKUP_DIR elsewhere points at
+// a host folder; the host alternative names that folder instead, never a
+// container path. When the name needed quoting, one extra line shows the same
+// name in double quotes: cmd.exe does not treat POSIX single quotes as quotes,
+// so a pasted spaced name would split — the POSIX lines stay for the container.
+const marker = join(dir, "verified");
+if (!isFile(marker)) {
+    const missing = existsSync(marker);
+    console.error(missing
+        ? `restore: ${name}/verified is not a regular file — an unverified backup is not a restore target`
+        : `restore: ${name} has no 'verified' marker — an unverified backup is not a restore target`);
     console.error(`verify it first: docker compose run --rm --entrypoint node backup verify-backup.mjs /backups/${shellQuote(name)}`);
     console.error(`  (or on the host, with Node 22+: node scripts/lib/verify-backup.mjs <host backup folder>/${shellQuote(name)})`);
+    if (shellQuote(name) !== name && !name.includes('"')) {
+        console.error(`  (cmd.exe: write the name in double quotes: "${name}")`);
+    }
     process.exit(1);
 }
 
