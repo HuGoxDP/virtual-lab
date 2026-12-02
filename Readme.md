@@ -585,7 +585,7 @@ VALUES ('test', 'Тест', 'math', 'Математика', 'Опис');
 - Node.js 20
 - npm 11.6+
 - Angular CLI 21
-- Доступ до GitHub Releases (движок — npm-залежність за URL, v0.2.0)
+- Доступ до GitHub Releases (движок — npm-залежність за URL, v0.3.0)
 
 ### Для запуску (runtime)
 - Docker + Docker Compose — більше нічого

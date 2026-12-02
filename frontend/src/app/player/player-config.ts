@@ -14,7 +14,7 @@ export const PLAYER_URL = '/player/player.html';
  * (pinned by the spec in this folder), so a returning browser can never mix a
  * cached engine with a new player, and the URL never needs a cache-buster.
  */
-export const ENGINE_URL = '/engine/0.2.0/WebEngineTS.standalone.js';
+export const ENGINE_URL = '/engine/0.3.0/WebEngineTS.standalone.js';
 /** The engine's default is `/basis/`, which 404s here: Angular publishes `src/assets` under `/assets`. */
 export const TRANSCODER_PATH = '/assets/basis/';
 
