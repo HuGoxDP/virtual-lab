@@ -43,7 +43,7 @@ export const PROJECT = 'vl-selfcheck';
 
 const COMPOSE_FILES = ['docker-compose.yml', 'docker-compose.selfcheck.yml'];
 
-const USAGE = `Usage: npm run selfhost-check -- [options]
+export const USAGE = `Usage: npm run selfhost-check -- [options]
 
 Clones a branch of this repo into a temp directory, builds and starts it with
 Docker Compose on a spare port, waits until it is healthy, takes and verifies one
@@ -58,7 +58,9 @@ backup, runs the e2e smoke against it, then tears it down.
                          prove it answers (docker-compose.editor.yml +
                          docker-compose.selfcheck-editor.yml)
   --editor-source <dir>  the editor's build context (Dockerfile in its root);
-                         default: the sibling WebEngineTSEditor checkout
+                         default: <source>/../../WebEngineTSEditor (for a URL
+                         source, the checkout that runs the script); pass
+                         --editor-source if your layout differs
   --lock <dir>           required: a held lock directory, e.g. .workers/locks/vl-db.lock
   --keep                 leave the temp clone and its stack on disk for inspection
   --verify-in-container  verify the backup inside the backup container (verify-backup.mjs --newest /backups) instead of on the host; the cloned --ref must ship the verifier in its backup image
@@ -104,6 +106,9 @@ export function parseArgs(argv) {
     } else if (arg === '--lock') { out.lock = need(arg, i); i += 1; }
     else throw new Error(`unknown argument "${arg}" (see --help)`);
   }
+  // HO1l D4: --editor-source without --editor is a refusal — the value would be
+  // silently ignored (research -52).
+  if (out.editorSource !== undefined && !out.editor) throw new Error('--editor-source needs --editor');
   return out;
 }
 
@@ -159,7 +164,6 @@ export function generateSecrets() {
  * @returns {Promise<boolean>}
  */
 export async function portFree(port) {
-  // File: selfhost-check.mjs
   // D9: free only when all three addresses bind and release. Any real bind
   // error means busy; EAFNOSUPPORT / EADDRNOTAVAIL on :: means no IPv6.
   const addresses = ['127.0.0.1', '0.0.0.0', '::'];
@@ -264,14 +268,14 @@ export function teardownCommands({ https = false, editor = false } = {}) {
  * the https overlay is appended by `composeArgs`, after the selfcheck file.
  *
  * @param {string} backupDir the host directory holding the backup
- * @param {{https?: boolean}} [opts]
+ * @param {{https?: boolean, editor?: boolean}} [opts]
  * @returns {string[]} `docker compose … run --rm --entrypoint node -e BACKUP_DIR=/backups -v <dir>:/backups backup verify-backup.mjs --newest /backups`
  */
-export function containerVerifyArgs(backupDir, { https = false } = {}) {
+export function containerVerifyArgs(backupDir, { https = false, editor = false } = {}) {
   return composeArgs([
     'run', '--rm', '--entrypoint', 'node', '-e', 'BACKUP_DIR=/backups',
     '-v', `${backupDir}:/backups`, 'backup', 'verify-backup.mjs', '--newest', '/backups',
-  ], { https });
+  ], { https, editor });
 }
 
 /**
@@ -346,6 +350,31 @@ export function judgeHttps(probes, { httpsBaseUrl }) {
  * @param {AbortSignal|null} signal
  * @returns {Promise<void>}
  */
+/**
+ * HO1l D8 (-29): a setTimeout that clears itself when `signal` aborts.
+ * Used as the default `sleep` for `waitHealthy` and `waitEditor` when no
+ * sleep is injected — an abort during the default 1 s sleep must not leave
+ * a pending Timeout that outlives the run.
+ *
+ * @param {number} ms
+ * @param {AbortSignal|null} signal
+ * @returns {Promise<void>}
+ */
+function abortableDelay(ms, signal) {
+  return new Promise(resolve => {
+    const t = setTimeout(() => {
+      if (signal) signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(t);
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    };
+    if (signal) signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 function sleepInterruptible(sleep, ms, signal) {
   if (!signal) return sleep(ms);
   if (signal.aborted) return Promise.resolve();
@@ -385,8 +414,9 @@ function sleepInterruptible(sleep, ms, signal) {
  * @param {{baseUrl: string, timeoutMs?: number, sleep?: (ms: number) => Promise<void>, log?: (line: string) => void, signal?: AbortSignal}} opts
  * @returns {Promise<{ok: boolean, reason: string, waitedMs: number}>}
  */
-export async function waitHealthy(probe, { baseUrl, timeoutMs = 300_000, sleep = ms => new Promise(r => setTimeout(r, ms)), log = () => {}, signal = null }) {
+export async function waitHealthy(probe, { baseUrl, timeoutMs = 300_000, sleep = undefined, log = () => {}, signal = null }) {
   const started = Date.now();
+  const effSleep = sleep ?? (ms => abortableDelay(ms, signal));
   let last = { ok: false, reason: 'not tried' };
   let attempt = 0;
   while (!signal?.aborted && Date.now() - started <= timeoutMs) {
@@ -400,7 +430,7 @@ export async function waitHealthy(probe, { baseUrl, timeoutMs = 300_000, sleep =
     if (last.ok) break;
     if (signal?.aborted) break;
     if (Date.now() - started + 1000 > timeoutMs) break;
-    await sleepInterruptible(sleep, 1000, signal);
+    await sleepInterruptible(effSleep, 1000, signal);
   }
   // An abort wins over a probe that happened to answer healthy in the same
   // attempt: the run is interrupted, not green.
@@ -419,8 +449,9 @@ export async function waitHealthy(probe, { baseUrl, timeoutMs = 300_000, sleep =
  * @param {{baseUrl: string, timeoutMs?: number, sleep?: (ms: number) => Promise<void>, log?: (line: string) => void, signal?: AbortSignal}} opts
  * @returns {Promise<{ok: boolean, reason: string, waitedMs: number}>}
  */
-async function waitEditor(probe, { baseUrl, timeoutMs = 60_000, sleep = ms => new Promise(r => setTimeout(r, ms)), log = () => {}, signal = null }) {
+async function waitEditor(probe, { baseUrl, timeoutMs = 60_000, sleep = undefined, log = () => {}, signal = null }) {
   const started = Date.now();
+  const effSleep = sleep ?? (ms => abortableDelay(ms, signal));
   const maxAttempts = Math.max(1, Math.ceil(timeoutMs / 1000));
   let last = 'no answer';
   for (let attempt = 1; attempt <= maxAttempts && !signal?.aborted; attempt += 1) {
@@ -437,7 +468,7 @@ async function waitEditor(probe, { baseUrl, timeoutMs = 60_000, sleep = ms => ne
     log(`  editor wait ${attempt}: no (${last})`);
     if (signal?.aborted) break;
     if (attempt === maxAttempts || Date.now() - started + 1000 > timeoutMs) break;
-    await sleepInterruptible(sleep, 1000, signal);
+    await sleepInterruptible(effSleep, 1000, signal);
   }
   return { ok: false, reason: signal?.aborted ? 'interrupted' : last, waitedMs: Date.now() - started };
 }
@@ -496,6 +527,21 @@ export function manualTeardownCommand({ https = false, editor = false, cloneDir 
 export function interruptMessage({ cloneDir, upStarted = false, https = false, editor = false }) {
   if (upStarted) return manualTeardownCommand({ https, editor, cloneDir });
   return `nothing was started; delete the temporary folder ${path.dirname(cloneDir)} (the clone is ${cloneDir})`;
+}
+
+/**
+ * -45: `SELFCHECK_EDITOR_SOURCE` is a compose interpolation, not a `.env` key —
+ * the check sets it in the scrubbed docker env, but an admin cleaning up by
+ * hand does not. This one line tells them which env var to export and what
+ * value to give it. Pure: no filesystem. `manualTeardownCommand` is pinned by
+ * existing tests (HO1j equality), so the hint is a separate log line.
+ *
+ * @param {{editor?: boolean, editorSource?: string|null}} opts
+ * @returns {string|null} the hint line, or null when not in editor mode
+ */
+export function editorSourceHint({ editor = false, editorSource = null } = {}) {
+  if (!editor || !editorSource) return null;
+  return `SELFCHECK_EDITOR_SOURCE must be set to ${editorSource} in the shell before this command`;
 }
 
 /**
@@ -589,8 +635,12 @@ export function runCommand(cmd, args, opts = {}) {
  * @returns {string}
  */
 export function why(res) {
-  const tail = ((res.stderr ?? '').trim() || (res.stdout ?? '').trim()).slice(-200);
-  return [res.error?.message, tail].filter(Boolean).join(' | ');
+  const parts = [res.error?.message];
+  const stderr = (res.stderr ?? '').trim();
+  const stdout = (res.stdout ?? '').trim();
+  if (stderr) parts.push(stderr.slice(-200));
+  if (stdout) parts.push(stdout.slice(-200));
+  return parts.filter(Boolean).join(' | ');
 }
 
 /**
@@ -670,7 +720,7 @@ export async function runCheck({
   exec = runCommand,
   probe = httpProbe,
   log = line => console.log(line),
-  sleep = ms => new Promise(r => setTimeout(r, ms)),
+  sleep = undefined,
   tmpRoot = os.tmpdir(),
   healthTimeoutMs = 300_000,
   git = runCommand,
@@ -737,7 +787,13 @@ export async function runCheck({
           // failure — it is the command that actually removes the stack.
           if (r.status !== 0 && cmd.includes('down')) {
             downFailed = true;
-            teardownFailed = `${cmd.slice(1).join(' ')} exited ${r.status}`;
+            // -44: a spawn failure has status null and error.message — name
+            // the error, not `exited null`. Accumulate with `; ` so a later
+            // removeDir failure does not mask this one.
+            const detail = Number.isInteger(r.status)
+              ? `${cmd.slice(1).join(' ')} exited ${r.status}`
+              : `${cmd.slice(1).join(' ')} failed: ${r.error?.message ?? 'no exit status'}`;
+            teardownFailed = teardownFailed ? `${teardownFailed}; ${detail}` : detail;
           }
         }
       }
@@ -747,7 +803,8 @@ export async function runCheck({
           removeDir(workdir);
         } catch (err) {
           // D6: rmSync failure -> record teardown failure; never mask the original.
-          teardownFailed = `could not remove ${workdir}: ${err.message}`;
+          // -44: accumulate with `; ` instead of overwriting the down failure.
+          teardownFailed = teardownFailed ? `${teardownFailed}; could not remove ${workdir}: ${err.message}` : `could not remove ${workdir}: ${err.message}`;
         }
       }
       if (teardownFailed) {
@@ -761,7 +818,13 @@ export async function runCheck({
         // so the admin knows the `cd` target still exists.
         if (downFailed) log(`  --   kept ${workdir}`);
         // D6: print the manual command so the admin knows what to clean up.
-        if (upAttempted) log(`  --   clean up by hand: ${manualTeardownCommand({ https, editor, cloneDir })}`);
+        if (upAttempted) {
+          log(`  --   clean up by hand: ${manualTeardownCommand({ https, editor, cloneDir })}`);
+          // -45: in editor mode the manual command's SELFCHECK_EDITOR_SOURCE is
+          // a compose var the admin's shell does not have — name it.
+          const hint = editorSourceHint({ editor, editorSource: resolvedEditorSource });
+          if (hint) log(`  --   ${hint}`);
+        }
       } else {
         log('  ok   teardown');
       }
@@ -770,7 +833,11 @@ export async function runCheck({
       // HO1d D5: --keep wins even on an abort — nothing is torn down, so the
       // admin gets the exact command to clean the kept stack up by hand.
       // Only when `up` was attempted: before that there is no stack.
-      if (upAttempted && signal?.aborted) log(`  --   clean up by hand: ${manualTeardownCommand({ https, editor, cloneDir: path.join(workdir, 'app') })}`);
+      if (upAttempted && signal?.aborted) {
+        log(`  --   clean up by hand: ${manualTeardownCommand({ https, editor, cloneDir: path.join(workdir, 'app') })}`);
+        const hint = editorSourceHint({ editor, editorSource: resolvedEditorSource });
+        if (hint) log(`  --   ${hint}`);
+      }
     }
     return result;
   }
@@ -877,7 +944,9 @@ export async function runCheck({
       const up = exec('docker', composeArgs(['up', '-d', '--build'], { https, editor }), { cwd: cloneDir, timeout: 30 * 60_000, env: dockerEnv });
       const upFailed = !step('up', up.status === 0, up.status === 0 ? '' : why(up).slice(0, 300));
       // D7: on a failed up the backend tail is the first evidence available.
-      if (upFailed) {
+      // -42: an interrupted `up` is the interruption, not a failure to
+      // diagnose — skip the log dump on abort.
+      if (upFailed && !signal?.aborted) {
         const upLogs = exec('docker', composeArgs(['logs', '--tail', '40', 'backend'], { https, editor }), { cwd: cloneDir, env: dockerEnv });
         dumpRedactedLogs(upLogs);
       }
@@ -893,7 +962,7 @@ export async function runCheck({
       const baseUrl = `http://127.0.0.1:${port}`;
       const httpsBaseUrl = `https://127.0.0.1:${httpsPort}`;
       const healthBase = https ? httpsBaseUrl : baseUrl;
-      const health = await waitHealthy(probe, { baseUrl: healthBase, timeoutMs: healthTimeoutMs, sleep, log, signal });
+      const health = await waitHealthy(probe, { baseUrl: healthBase, timeoutMs: healthTimeoutMs, sleep: sleep ?? (ms => abortableDelay(ms, signal)), log, signal });
       // An aborted health wait is the interruption itself, not a failed healthy
       // step: no logs dump, the named 'interrupted' result and normal teardown.
       if (signal?.aborted) { result = interrupted(); break run; }
@@ -924,7 +993,7 @@ export async function runCheck({
       // abortable wait as health, a shorter window (60 s) and the last status
       // becomes the failure detail.
       if (editor) {
-        const editorAnswer = await waitEditor(probe, { baseUrl: healthBase, timeoutMs: editorTimeoutMs, sleep, log, signal });
+        const editorAnswer = await waitEditor(probe, { baseUrl: healthBase, timeoutMs: editorTimeoutMs, sleep: sleep ?? (ms => abortableDelay(ms, signal)), log, signal });
         if (signal?.aborted) { result = interrupted(); break run; }
         if (!step('editor', editorAnswer.ok, `${editorAnswer.reason} after ${Math.round(editorAnswer.waitedMs / 1000)}s`)) {
           result = { ok: false, steps, failed: 'editor' }; break run;
@@ -963,7 +1032,7 @@ export async function runCheck({
       // host verifier below stays the default, textually unchanged. The marker
       // check and every later step are shared by both modes.
       if (verifyInContainer) {
-        const child = exec('docker', containerVerifyArgs(backupDir, { https }), { cwd: cloneDir, timeout: 10 * 60_000, env: dockerEnv });
+        const child = exec('docker', containerVerifyArgs(backupDir, { https, editor }), { cwd: cloneDir, timeout: 10 * 60_000, env: dockerEnv });
         if (child.status !== 0) {
           // HO1j D6: the verifier's own words, not compose's progress line.
           step('backup', false, childTail(child));
@@ -1050,6 +1119,9 @@ export async function runCheck({
         if (parts.length === 0) return why(smoke);
         const deduped = [...new Set(parts)];
         let detail = deduped.join(' | ');
+        // -43: a spawn error (e.g. ETIMEDOUT) is lost when stdout has failure
+        // lines — append it so the admin sees why the smoke could not run.
+        if (smoke.error?.message && smoke.status !== 0) detail += ` | ${smoke.error.message}`;
         if (detail.length > 300) detail = detail.slice(0, 300) + '…';
         return detail;
       };
