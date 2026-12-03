@@ -2,7 +2,7 @@
 //
 // What the deployed student player can read — the one place that says so.
 //
-// The player is the engine the frontend depends on: the `v0.2.0` release tarball
+// The player is the engine the frontend depends on: the `v0.3.0` release tarball
 // (A10), fetched from GitHub Releases rather than committed as a file. The
 // platform refuses at upload (and so in `publish:release`) and at
 // `import:assets` anything that build would misread, because the player itself
@@ -23,7 +23,7 @@
 //
 //   PREFAB_FORMAT_VERSIONS — a prefab file is read differently: it goes through
 //     `Resources`/`AssetFiles`, which preloads the prefabs nested inside it (A5's
-//     E3/E5), and the engine the platform now ships (the v0.2.0 release, A10)
+//     E3/E5), and the engine the platform now ships (the v0.3.0 release, A10)
 //     reads version-2 prefab files. So a `.prefab.json` may be 1 or 2; a scene
 //     may not. A prefab a script instantiates at runtime is written by
 //     `Prefab.toJSON`, which emits 2 exactly when it holds an internal

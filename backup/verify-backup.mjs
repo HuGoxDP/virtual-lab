@@ -16,9 +16,8 @@
 // validation walk, not an extractor — a bad header checksum or a truncated
 // final entry is the failure it exists to find.
 
-import { createReadStream, existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createReadStream, existsSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { createGunzip, gunzipSync } from 'node:zlib';
-import { pipeline } from 'node:stream/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -106,16 +105,36 @@ export class TarWalker {
         return;
       }
 
-      // The size is octal in 12 bytes; NUL and space terminate it.
-      const sizeField = header.subarray(124, 136).toString('latin1').replace(/[\0 ]+$/, '');
-      if (!/^[0-7]*$/.test(sizeField)) {
-        this.error = `size field is not octal at byte ${offset}`;
-        return;
-      }
-      const size = parseInt(sizeField || '0', 8);
-      if (!Number.isFinite(size)) {
-        this.error = `size field is not a number at byte ${offset}`;
-        return;
+      // The size is octal in 12 bytes; NUL and space terminate it. GNU tar
+      // writes members of 8 GiB and more in base 256 instead: the field's
+      // first byte carries bit 0x80 and the eleven that follow are a
+      // big-endian number. 0xff marks a negative size, which no member has;
+      // beyond Number.MAX_SAFE_INTEGER the padding math below is no longer
+      // exact, so the field is named as too large instead of mis-walked.
+      let size;
+      if (header[124] & 0x80) {
+        if (header[124] === 0xff) {
+          this.error = `size field is negative at byte ${offset}`;
+          return;
+        }
+        let big = BigInt(header[124] & 0x7f);
+        for (let i = 125; i < 136; i += 1) big = (big << 8n) | BigInt(header[i]);
+        if (big > BigInt(Number.MAX_SAFE_INTEGER)) {
+          this.error = `size field is too large at byte ${offset}`;
+          return;
+        }
+        size = Number(big);
+      } else {
+        const sizeField = header.subarray(124, 136).toString('latin1').replace(/[\0 ]+$/, '');
+        if (!/^[0-7]*$/.test(sizeField)) {
+          this.error = `size field is not octal at byte ${offset}`;
+          return;
+        }
+        size = parseInt(sizeField || '0', 8);
+        if (!Number.isFinite(size)) {
+          this.error = `size field is not a number at byte ${offset}`;
+          return;
+        }
       }
 
       const padded = Math.ceil(size / BLOCK) * BLOCK;
@@ -333,6 +352,25 @@ export function verifyBackup(dir) {
  * drained even when `onChunk` records a tar error, so a later gzip error still
  * wins — matching `gunzipSync` before `walkTar` in the sync path.
  *
+ * AC-27: a valid member followed by zero bytes must be accepted, exactly as
+ * `gunzipSync` accepts it. Node's native inflater, once a member has ended,
+ * closes the output as soon as the next input byte is zero and ignores the rest
+ * of the file; the read side only sees that rule per chunk, so the gunzip is fed
+ * by hand and feeding stops the moment the engine stops consuming. `pipeline`
+ * cannot express that: it ends the gunzip itself on 'end' (the gunzip closes
+ * before the file has been fully read), and a chunk boundary that restarts
+ * member parsing would make the answer depend on where the read chunks fall.
+ * The file is still read to EOF after the stop, so a read error anywhere is
+ * still the failure `readFileSync` reports in the sync path.
+ *
+ * Not every zlib failure reaches a write callback: a chunk the engine accepts
+ * (a member followed by a non-zero byte, a truncated member) can leave the
+ * failure on the output stream alone, ending it with the error after the
+ * callback already ran with none. That rejection is returned here, so the
+ * message is exactly `gunzipSync`'s for the same bytes (AC-27), and it wins
+ * over anything `onChunk` recorded — the order the sync path gets from running
+ * the gunzip before the walker.
+ *
  * @param {string} file
  * @param {{highWaterMark?: number, chunkSize?: number}} opts
  * @param {(chunk: Buffer) => void} onChunk
@@ -341,14 +379,63 @@ export function verifyBackup(dir) {
 async function streamGzip(file, opts, onChunk) {
   const readOpts = opts.highWaterMark === undefined ? undefined : { highWaterMark: opts.highWaterMark };
   const gzipOpts = opts.chunkSize === undefined ? undefined : { highWaterMark: opts.chunkSize };
+  const gunzip = createGunzip(gzipOpts);
+  // Started before the reads, so the engine's output is consumed as it comes.
+  // Its rejection is captured, never swallowed: the gunzip reports some
+  // failures only by ending this output stream with them — the write callback
+  // of the chunk that triggered the error has already run with no error — so
+  // this reader, not the callback, is the engine's error channel. `onChunk`
+  // itself never throws (TarWalker records, it does not throw), so a rejection
+  // here is always the engine's.
+  let readerErr;
+  const inflated = (async () => {
+    for await (const c of gunzip) onChunk(c);
+  })().catch(e => { readerErr = e; });
   try {
-    await pipeline(
-      createReadStream(file, readOpts),
-      createGunzip(gzipOpts),
-      async source => { for await (const chunk of source) onChunk(chunk); },
-    );
+    let fed = 0;
+    let stopped = false;
+    for await (const chunk of createReadStream(file, readOpts)) {
+      // After the stop the file is still read to EOF — a read error anywhere is
+      // a failure, as `readFileSync` gives it in the sync path — but the
+      // remaining bytes are never fed to the engine again.
+      if (!stopped) {
+        fed += chunk.length;
+        await new Promise((resolve, reject) => {
+          // A failed write is not always reported to its own callback: it can
+          // be left uncalled (awaiting it alone would hang), so race the write
+          // against the gunzip's 'error' and drop the listener on either
+          // outcome. Where the callback does run with no error, the engine
+          // ends the output stream with the failure instead — `readerErr`.
+          const onError = err => { gunzip.off('error', onError); reject(err); };
+          gunzip.on('error', onError);
+          try {
+            gunzip.write(chunk, err => {
+              gunzip.off('error', onError);
+              if (err) reject(err); else resolve();
+            });
+          } catch (err) {
+            gunzip.off('error', onError);
+            reject(err);
+          }
+        });
+        // `bytesWritten` is what the engine consumed: a callback fires after
+        // the whole chunk is consumed unless it stopped, so this decides the
+        // member-end-plus-zero rule synchronously, with no race against 'end'.
+        if (gunzip.bytesWritten < fed) stopped = true;
+      }
+    }
+    gunzip.end();
+    await inflated;
+    // A zlib failure the write callback could not report: the chunk that
+    // triggered it was accepted, so the engine ends the output stream with the
+    // error instead. This is what `gunzipSync` gives for the same file (AC-27),
+    // and it must win over anything `onChunk` recorded — as it did in the sync
+    // path, where the gunzip runs before the walker.
+    if (readerErr) return readerErr.message;
     return null;
   } catch (err) {
+    gunzip.destroy();
+    await inflated.catch(() => {});
     return err.message;
   }
 }
@@ -417,6 +504,68 @@ export function newestBackup(root) {
 }
 
 /**
+ * Why `root` cannot be a backup root, or null when it can: a path that is not
+ * there, a regular file, or a directory this user may not read. Without the
+ * check `newestBackup` returns null for the first two (and the admin cannot
+ * tell which happened) and throws an unnamed `readdirSync` error for the third.
+ *
+ * @param {string} root — the path given after `--newest`.
+ * @returns {string|null} the reason, or null when the root can be read.
+ */
+function rootProblem(root) {
+  if (!existsSync(root)) return 'no such directory';
+  try {
+    readdirSync(root, { withFileTypes: true });
+    return null;
+  } catch (error) {
+    if (error.code === 'ENOTDIR') return 'not a directory';
+    if (error.code === 'EACCES' || error.code === 'EPERM') return 'unreadable';
+    return error.message;
+  }
+}
+
+/**
+ * One line for an error the CLI names without a stack trace: the code first
+ * (`EACCES`, `ENOTDIR`, `error` when the thrower named none), then the message
+ * with the code prefix Node already baked into it removed.
+ *
+ * @param {unknown} error
+ * @returns {string}
+ */
+function namedError(error) {
+  const named = error !== null && typeof error === 'object';
+  const code = (named && error.code) ? String(error.code) : 'error';
+  const raw = (named && error.message) ? String(error.message) : String(error);
+  const message = raw.startsWith(`${code}: `) ? raw.slice(code.length + 2) : raw;
+  return `${code}: ${message}`;
+}
+
+/**
+ * True when `argv1` names this very file — directly, or through a symlink to
+ * it. `path.resolve` alone misses the symlink case: an admin who links one
+ * name to the CLI (`~/.local/bin/verify-backup -> …/backup/verify-backup.mjs`)
+ * gets `process.argv[1]` as the link, the resolve misses and the CLI verifies
+ * nothing in silence. The real path decides, so both entries (this file and
+ * scripts/lib) share this one check.
+ *
+ * @param {string|undefined} argv1 — `process.argv[1]`.
+ * @param {string} entryUrl — the entry module's own `import.meta.url`.
+ * @returns {boolean}
+ */
+export function isMainModule(argv1, entryUrl) {
+  if (!argv1) return false;
+  const target = fileURLToPath(entryUrl);
+  let here;
+  try {
+    here = path.resolve(argv1);
+    if (here === target) return true;
+    return realpathSync(here) === realpathSync(target);
+  } catch {
+    return here === target;
+  }
+}
+
+/**
  * The shared CLI body: `node verify-backup.mjs <backup-dir>` or
  * `node verify-backup.mjs --newest <backup-root>` — the step the restore
  * procedure runs before `restore.mjs` will accept a backup. One line per
@@ -439,9 +588,14 @@ export async function runCli(argv, io = {}) {
   };
 
   let dir;
-  if (argv.length === 1 && argv[0] && !argv[0].startsWith('--')) {
+  if (argv.length === 1 && argv[0] && !argv[0].startsWith('-')) {
     dir = argv[0];
-  } else if (argv.length === 2 && argv[0] === '--newest' && argv[1] && !argv[1].startsWith('--')) {
+  } else if (argv.length === 2 && argv[0] === '--newest' && argv[1] && !argv[1].startsWith('-')) {
+    const problem = rootProblem(argv[1]);
+    if (problem) {
+      err.write(`no backup directory under ${argv[1]} (${problem})\n`);
+      return 2;
+    }
     dir = newestBackup(argv[1]);
     if (!dir) {
       err.write(`no backup directory under ${argv[1]}\n`);
@@ -452,13 +606,27 @@ export async function runCli(argv, io = {}) {
     return usage();
   }
 
-  const result = await verifyBackupStream(dir);
+  // An fs error the verifier itself did not name — an unreadable volumes/
+  // directory, a permission that changed mid-run — is one named line and exit
+  // 1, never a stack trace over the checks an admin is meant to read.
+  let result;
+  try {
+    result = await verifyBackupStream(dir);
+  } catch (error) {
+    out.write(`not verified: ${namedError(error)}\n`);
+    return 1;
+  }
   for (const check of result.checks) out.write(`${check.ok ? 'ok  ' : 'FAIL'} ${check.name}${check.detail ? ` — ${check.detail}` : ''}\n`);
   out.write(result.ok ? `verified: ${dir}\n` : `not verified: ${result.error}\n`);
   return result.ok ? 0 : 1;
 }
 
-const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
-if (isMain) {
-  runCli(process.argv.slice(2)).then(code => process.exit(code));
+if (isMainModule(process.argv[1], import.meta.url)) {
+  runCli(process.argv.slice(2))
+    .then(code => process.exit(code))
+    .catch(error => {
+      // Whatever escapes runCli's own handling: named, once, exit 1.
+      process.stderr.write(`verify-backup failed: ${namedError(error)}\n`);
+      process.exit(1);
+    });
 }

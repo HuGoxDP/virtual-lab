@@ -25,7 +25,7 @@ is the working guide**: architecture, conventions, and the rules that are easy t
 This is the **consumer** end of a four-repo ecosystem (all under `C:\Users\HuGox\WebstormProjects\`):
 
 - **WebEngineTS** — the 3D engine, a consumable npm library. Depends on its **GitHub Release**
-  tarball (`v0.2.0` is the current one: `…/releases/download/v0.2.0/WebEngineTS-0.2.0.tgz`), not on
+  tarball (`v0.3.0` is the current one: `…/releases/download/v0.3.0/WebEngineTS-0.3.0.tgz`), not on
   a committed file — the Docker build fetches it (A10).
 - **ScenarioCreator** — build pipeline that compiles scenario source into distributable `.zip`
   archives. Scenario *content* lives there, never here.

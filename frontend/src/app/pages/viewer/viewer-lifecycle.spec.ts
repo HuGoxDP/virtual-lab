@@ -133,7 +133,7 @@ describe('ViewerComponent on PlayerHost', () => {
       expect(host.options).toMatchObject({
         playerUrl: '/player/player.html',
         // A10: the released engine, from its versioned path.
-        engineUrl: '/engine/0.2.0/WebEngineTS.standalone.js',
+        engineUrl: '/engine/0.3.0/WebEngineTS.standalone.js',
         transcoderPath: '/assets/basis/',
       });
       expect(host.container).toBe(el(fixture).querySelector('.player-host'));
