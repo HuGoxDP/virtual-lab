@@ -9,7 +9,7 @@ const express = require('express');
 const { pool, inTransaction } = require('../db');
 const { authorize, canEditScenario, requireLiveKey } = require('../auth');
 const audit = require('../audit');
-const { validateFeatures, forbiddenAuthorFields, imageUrlProblem, scenarioTextProblem } = require('../catalog-input');
+const { validateFeatures, forbiddenAuthorFields, imageUrlProblem, scenarioTextProblem, scenarioIdProblem } = require('../catalog-input');
 const { ADMIN_COLUMNS } = require('../scenario-rows');
 const { applyTransition } = require('../workflow');
 const { httpError, sendError } = require('../http-error');
@@ -25,6 +25,30 @@ const forbiddenFieldsError = fields => ({
 async function categoryExists(db, slug) {
   const { rowCount } = await db.query('SELECT 1 FROM categories WHERE slug = $1', [slug]);
   return rowCount > 0;
+}
+
+/**
+ * A PUT with no `categoryLabel` but a `category` must keep the row's
+ * `category_label` in step with the category's own label.
+ *
+ * @returns {boolean} true only when the caller changed the category and left the label to us
+ */
+function needsLabelSync(category, categoryLabel) {
+  return category !== undefined && categoryLabel === undefined;
+}
+
+/**
+ * Point a scenario's `category_label` at the chosen category's label. A category with no
+ * row leaves the label untouched; this runs inside the caller's transaction.
+ *
+ * @param {import('pg').PoolClient} db
+ * @param {string} id
+ * @param {string} category  the category slug that was just written
+ */
+async function syncCategoryLabel(db, id, category) {
+  const { rows } = await db.query('SELECT label FROM categories WHERE slug = $1', [category]);
+  if (!rows[0]) return; // no category row yet (an author, or a not-yet-created slug): leave it
+  await db.query('UPDATE scenarios SET category_label = $2 WHERE id = $1', [id, rows[0].label]);
 }
 
 // ── GET /api/admin/scenarios ─────────────────────────
@@ -87,6 +111,9 @@ router.post('/api/catalog', authorize('author'), async (req, res) => {
         : 'Обов\'язкові поля: id, title, category, categoryLabel',
     });
   }
+
+  const idProblem = scenarioIdProblem(id);
+  if (idProblem) return res.status(400).json({ error: idProblem });
 
   const textProblem = scenarioTextProblem(req.body);
   if (textProblem) return res.status(400).json({ error: textProblem });
@@ -245,6 +272,12 @@ router.put('/api/catalog/:id', authorize('author'), async (req, res) => {
         await db.query(`UPDATE scenarios SET ${fields.join(', ')} WHERE id = $${paramIndex}`, values);
         await audit.record(db, principal, 'scenario.update', id, { fields: changed });
       }
+
+      // A changed category with no `categoryLabel` (an author, or a moderator who left it out)
+      // would otherwise leave `category_label` stale. An explicit label already won above.
+      if (needsLabelSync(category, categoryLabel)) {
+        await syncCategoryLabel(db, id, category);
+      }
     });
 
     res.json({ message: 'Сценарій оновлено', id });
@@ -274,4 +307,4 @@ router.delete('/api/catalog/:id', authorize('moderator'), async (req, res) => {
   }
 });
 
-module.exports = { router, ensureCategory };
+module.exports = { router, ensureCategory, needsLabelSync, syncCategoryLabel };

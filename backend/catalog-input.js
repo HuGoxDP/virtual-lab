@@ -161,4 +161,19 @@ function scenarioTextProblem(body) {
 /** The catalog id a `from-archive` scenario takes from its manifest: a slug of 2-100 characters. */
 const SCENARIO_ID_PATTERN = /^[a-z0-9][a-z0-9-]{1,99}$/;
 
-module.exports = { SCENARIO_TEXT_LIMITS, scenarioTextProblem, SCENARIO_ID_PATTERN, CATEGORY_SLUG_PATTERN, validateCategory, imageUrlProblem, validateFeatures, forbiddenAuthorFields, AUTHOR_FORBIDDEN_FIELDS, MAX_FEATURES, MAX_FEATURE_TITLE, MAX_FEATURE_SUBTITLE };
+/**
+ * Why a catalog id is not a slug (2-100 characters of a-z, 0-9 and "-"), or null.
+ * An id becomes a URL segment and a manifest name, so it is validated before it
+ * reaches any query.
+ *
+ * @param {unknown} id
+ * @returns {string|null} a Ukrainian message for the client, or null
+ */
+function scenarioIdProblem(id) {
+  if (typeof id !== 'string' || !SCENARIO_ID_PATTERN.test(id)) {
+    return 'id має бути slug із 2–100 символів: a-z, 0-9 та "-"';
+  }
+  return null;
+}
+
+module.exports = { SCENARIO_TEXT_LIMITS, scenarioTextProblem, SCENARIO_ID_PATTERN, scenarioIdProblem, CATEGORY_SLUG_PATTERN, validateCategory, imageUrlProblem, validateFeatures, forbiddenAuthorFields, AUTHOR_FORBIDDEN_FIELDS, MAX_FEATURES, MAX_FEATURE_TITLE, MAX_FEATURE_SUBTITLE };
