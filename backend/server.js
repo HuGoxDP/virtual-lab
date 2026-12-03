@@ -9,7 +9,7 @@ const cors = require('cors');
 const { runMigrations } = require('./migrations');
 const storage = require('./storage');
 const { pool } = require('./db');
-const { bootstrapToken, bootstrapTokenWarning, httpsRequired, tokensMatch } = require('./auth');
+const { bootstrapToken, bootstrapPlaceholderError, bootstrapTokenWarning, httpsRequired, tokensMatch } = require('./auth');
 const { parseMaxArchiveBytes } = require('./config');
 const catalogPublic = require('./routes/catalog-public');
 const { parseLimit, parseOffset, escapeLikePattern, parseSort } = catalogPublic;
@@ -34,7 +34,10 @@ const trustProxy = parseTrustProxy(process.env.TRUST_PROXY);
 if (trustProxy.warning) console.warn(`[API] ${trustProxy.warning}`);
 app.set('trust proxy', trustProxy.value);
 
-if (!bootstrapToken() && require.main === module) {
+const placeholderError = bootstrapPlaceholderError();
+if (placeholderError && require.main === module) {
+  console.error(placeholderError);
+} else if (!bootstrapToken() && require.main === module) {
   console.warn('[AUTH] ADMIN_TOKEN is not set — bootstrap moderator is off (personal keys still work)');
 }
 
