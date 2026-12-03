@@ -198,7 +198,12 @@ export class ScenarioPublishComponent {
     this.busy.set(true);
     this.error.set(null);
     try {
-      await this.api.transition(this.scenario().id, spec.action, spec.needsNote ? this.note().trim() || undefined : undefined);
+      await this.api.transition(
+        this.scenario().id,
+        spec.action,
+        spec.needsNote ? this.note().trim() || undefined : undefined,
+        spec.action === 'approve' ? this.scenario().currentVersion?.id : undefined
+      );
       this.note.set('');
       this.toast.show(DONE_TOAST[spec.action]);
       this.changed.emit();
