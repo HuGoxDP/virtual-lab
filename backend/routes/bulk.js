@@ -13,7 +13,7 @@
 const express = require('express');
 
 const { inTransaction } = require('../db');
-const { authorize } = require('../auth');
+const { authorize, requireLiveKey } = require('../auth');
 const audit = require('../audit');
 const { MAX_BULK_IDS } = require('../config');
 const { applyTransition } = require('../workflow');
@@ -29,6 +29,7 @@ const ACTIONS = {
   unpublish: transition('unpublish'),
 
   async 'set-category'(db, principal, id, { category }) {
+    await requireLiveKey(db, principal); // F-R1: a revoked key changes nothing
     const { rows: [target] } = await db.query('SELECT label FROM categories WHERE slug = $1 FOR SHARE', [category]);
     if (!target) throw httpError(400, 'Невідома категорія');
     const { rowCount } = await db.query(
@@ -40,6 +41,7 @@ const ACTIONS = {
   },
 
   async delete(db, principal, id) {
+    await requireLiveKey(db, principal); // F-R1: a revoked key deletes nothing
     const { rowCount } = await db.query('DELETE FROM scenarios WHERE id = $1', [id]);
     if (!rowCount) throw httpError(404, 'Сценарій не знайдено');
     await audit.record(db, principal, 'scenario.delete', id, { bulk: true });
@@ -74,4 +76,4 @@ router.post('/api/scenarios/bulk', authorize('moderator'), async (req, res) => {
   res.json({ results });
 });
 
-module.exports = { router };
+module.exports = { router, ACTIONS };
