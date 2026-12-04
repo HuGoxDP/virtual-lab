@@ -52,6 +52,10 @@ const same = (a: Fields[keyof Fields], b: Fields[keyof Fields]): boolean =>
     ? a === b
     : JSON.stringify(cleanFeatures(a)) === JSON.stringify(cleanFeatures(b));
 
+/** The server stores a trimmed title, so compare titles padded-insensitively on both sides. */
+const comparable = (key: keyof Fields, value: Fields[keyof Fields]): Fields[keyof Fields] =>
+  key === 'title' && typeof value === 'string' ? value.trim() : value;
+
 /**
  * The Метадані form (prototype 2g): the fields a student sees, "Що всередині", the cover image, the live
  * catalog card and the readiness list. It is reused by the upload wizard, so it asks only for the row and
@@ -234,7 +238,9 @@ export class ScenarioMetaFormComponent implements OnInit {
   private readonly changedFields = computed(() => {
     const base = this.baseline();
     const edits = this.edits();
-    return (Object.keys(edits) as (keyof Fields)[]).filter(key => !same(edits[key]!, base[key]));
+    return (Object.keys(edits) as (keyof Fields)[]).filter(
+      key => !same(comparable(key, edits[key]!), comparable(key, base[key]))
+    );
   });
 
   /** True while any field differs from what the server holds. The parent asks before discarding it. */
@@ -311,7 +317,15 @@ export class ScenarioMetaFormComponent implements OnInit {
           this.previewWarnings.set([]);
         } else {
           this.edits.update(edits =>
-            Object.fromEntries(Object.entries(edits).filter(([key, v]) => !same(v as Fields[keyof Fields], base[key as keyof Fields])))
+            Object.fromEntries(
+              Object.entries(edits).filter(
+                ([key, v]) =>
+                  !same(
+                    comparable(key as keyof Fields, v as Fields[keyof Fields]),
+                    comparable(key as keyof Fields, base[key as keyof Fields])
+                  )
+              )
+            )
           );
         }
       });
