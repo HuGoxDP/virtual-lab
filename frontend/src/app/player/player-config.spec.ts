@@ -10,7 +10,8 @@ import { ENGINE_URL, PLAYER_HOST_FACTORY, PLAYER_URL, TRANSCODER_PATH, playerHos
 
 /** The engine the frontend depends on — the release tarball's own version. */
 const engineVersion = (): string =>
-  JSON.parse(readFileSync('node_modules/WebEngineTS/package.json', 'utf8')).version as string;
+  (JSON.parse(readFileSync('node_modules/WebEngineTS/package.json', 'utf8')).version as string)
+    .replace(/-local\..*$/, ''); // release:local stamps a prerelease
 
 describe('player config', () => {
   it('the options carry the player, engine and transcoder locations and the caller\'s callbacks', () => {

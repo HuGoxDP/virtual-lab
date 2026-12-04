@@ -10,7 +10,7 @@
 
 services:
   test-database:
-    image: postgres:16-alpine
+    image: postgres:16.15-alpine
     container_name: VirtualLabTestDatabase
     environment:
       POSTGRES_DB: virtual_lab_test
