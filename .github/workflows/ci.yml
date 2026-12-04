@@ -19,7 +19,7 @@ concurrency:
 jobs:
   backend:
     name: Backend tests
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
 
     services:
       postgres:
@@ -41,7 +41,7 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
           cache: npm
           cache-dependency-path: backend/package-lock.json
 
@@ -58,18 +58,20 @@ jobs:
           DB_USER: test_user
           DB_PASSWORD: test_password
           ADMIN_TOKEN: ci-admin-token
+          ARCHIVE_ROOT: ${{ runner.temp }}/archives
+          PREVIEW_ROOT: ${{ runner.temp }}/previews
         run: npm test
 
   frontend:
     name: Frontend build & tests
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
 
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
 
       # Not `npm ci`: the lockfile is generated on Windows, where @napi-rs/nice
       # resolves to a native MSVC binary. On Linux it falls back to the wasm
@@ -89,7 +91,7 @@ jobs:
 
   docker:
     name: Docker build
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
 
     steps:
       - uses: actions/checkout@v4
@@ -103,7 +105,7 @@ jobs:
 
   e2e:
     name: Playwright (opt-in)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     # Deliberately NOT a per-PR gate.
     #
     # These tests need a catalog with real scenarios in it, and scenario content
@@ -123,7 +125,7 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
 
       - name: Start the stack
         run: |
@@ -165,7 +167,7 @@ jobs:
 
   config:
     name: Config checks
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
 
     steps:
       - uses: actions/checkout@v4
@@ -189,9 +191,13 @@ jobs:
           tar -xzf frontend/WebEngineTS-0.1.0.tgz -C "$RUNNER_TEMP/snippets" --strip-components=3 package/dist/player/player.nginx.conf
           # lti-pick.conf is rendered at container start in the real image (15-lti-frame-ancestors.sh); render it here.
           LTI_FRAME_ANCESTORS="https://moodle.example.edu" LTI_PICK_CONF="$RUNNER_TEMP/lti-pick.conf" sh nginx/15-lti-frame-ancestors.sh
+          HTTPS_REDIRECT_PORT=8443 HTTPS_REDIRECT_CONF="$RUNNER_TEMP/https-redirect.conf" sh nginx/10-https-redirect.sh
+          node nginx/make-cert.mjs "$RUNNER_TEMP/tls"
           docker run --rm --add-host backend:127.0.0.1 \
             -v "$PWD/nginx/nginx.conf:/etc/nginx/conf.d/default.conf:ro" \
             -v "$PWD/nginx/csp.conf:/etc/nginx/csp.conf:ro" \
+            -v "$RUNNER_TEMP/https-redirect.conf:/etc/nginx/https-redirect.conf:ro" \
+            -v "$RUNNER_TEMP/tls:/etc/nginx/tls:ro" \
             -v "$RUNNER_TEMP/lti-pick.conf:/etc/nginx/lti-pick.conf:ro" \
             -v "$RUNNER_TEMP/snippets/player.nginx.conf:/etc/nginx/snippets/player.nginx.conf:ro" \
             nginx:alpine nginx -t

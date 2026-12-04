@@ -209,7 +209,7 @@ describe('ScenarioChecksComponent', () => {
       expect(ran).toEqual([current]);
       await settle(fixture, 12);
       expect(fetch).toHaveBeenCalledWith(current.url, expect.anything());
-      expect(host.load).toHaveBeenCalledWith({ kind: 'blob', blob: expect.any(Blob) }, { diag: false });
+      expect(host.load).toHaveBeenCalledWith({ kind: 'blob', blob: expect.objectContaining({ size: expect.any(Number), type: expect.any(String) }) }, { diag: false });
       expect(host.measure).toHaveBeenCalledWith(10);
       await answerSave(
         { ...METRICS, userAgent: UA() },

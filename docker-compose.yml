@@ -8,7 +8,7 @@ services:
 
   # ── PostgreSQL ──────────────────────────────────────
   database:
-    image: postgres:16-alpine
+    image: postgres:16.15-alpine
     container_name: VirtualLabDatabase
     restart: unless-stopped
     env_file: .env

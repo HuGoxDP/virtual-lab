@@ -41,7 +41,7 @@ describe('TestRunComponent', () => {
     setup();
     await settle(fixture, 12);
     expect(fetch).toHaveBeenCalledWith('/scenarios/abc.zip', expect.objectContaining({ signal: expect.anything() }));
-    expect(host.load).toHaveBeenCalledWith({ kind: 'blob', blob: expect.any(Blob) }, { diag: false });
+    expect(host.load).toHaveBeenCalledWith({ kind: 'blob', blob: expect.objectContaining({ size: expect.any(Number), type: expect.any(String) }) }, { diag: false });
     expect(host.measure).toHaveBeenCalledWith(10);
     expect(finished).toHaveLength(1);
     expect(finished[0]).toMatchObject({ timeToFirstFrameMs: 1200, avgFps: 60, consoleErrors: 2, engineBuild: 'b1' });

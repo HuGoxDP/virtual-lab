@@ -4,7 +4,7 @@
 # and gzip (the volume copies). Alpine's Node is enough — the scripts have no
 # dependencies. The image is small on purpose: it runs nightly on the host the
 # stack runs on.
-FROM alpine:3.20
+FROM alpine:3.20.8
 
 RUN apk add --no-cache nodejs postgresql16-client tar gzip
 
