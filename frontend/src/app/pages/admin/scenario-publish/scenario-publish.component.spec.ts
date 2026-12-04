@@ -111,7 +111,7 @@ describe('ScenarioPublishComponent', () => {
     it('DW-5.4 publishes a scenario in review', async () => {
       await open(adminRow('alpha', { status: 'review' }), 'moderator');
       expect(actionButtons()).toEqual(['Опублікувати', 'Повернути на доопрацювання', 'Відкликати з перевірки']);
-      await run('approve', 'published');
+      await run('approve', 'published', { versionId: 1 });
       expect(TestBed.inject(ToastService).message()).toBe('Опубліковано в каталозі');
       expect(changed).toBe(1);
     });
