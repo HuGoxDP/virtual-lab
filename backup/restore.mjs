@@ -27,9 +27,12 @@ const env = (name, fallback) => {
 // a backtick, …) so the suggested verify command can be pasted as written. A
 // plain name stays byte-identical to the old hint. POSIX single quotes, with an
 // embedded `'` written as the standard end/escape/restart sequence.
+// cmd.exe on Windows needs double quotes.
 const shellQuote = (name) => /^[A-Za-z0-9_./:@%+=-]+$/.test(name)
     ? name
-    : `'${name.replace(/'/g, "'\\''")}'`;
+    : process.platform === "win32" && !name.includes('"')
+        ? `"${name}"`
+        : `'${name.replace(/'/g, "'\\''")}'`;
 
 // The marker a verified backup holds: the verifier's writeFileSync leaves a
 // zero-byte *file*. The gate below must match that shape exactly — a

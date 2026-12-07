@@ -167,6 +167,8 @@ async function main() {
   const objects = new Map();
   const imported = [];
   const problems = [];
+  // Scenarios refused for a missing object: not staged, run exits 1.
+  let missingObjects = 0;
 
   for (const file of manifestFiles) {
     let manifest;
@@ -219,6 +221,7 @@ async function main() {
       ...(manifest.assets ?? []).flatMap(a => a.lods ?? []),
     ].filter(entry => typeof entry.url === 'string');
 
+    let refused = false;
     let scenarioBytes = 0;
     for (const holder of holders) {
       let store;
@@ -236,6 +239,8 @@ async function main() {
           size = (await stat(source)).size;
         } catch {
           problems.push(`${manifest.id}: missing object ${holder.url}`);
+          missingObjects++;
+          refused = true;
           continue;
         }
 
@@ -252,6 +257,8 @@ async function main() {
       // resolved against the manifest's directory — see the header.
       holder.url = store;
     }
+
+    if (refused) continue;
 
     await writeFile(
       path.join(staging, `${manifest.id}.json`),
@@ -288,6 +295,14 @@ async function main() {
   if (imported.length === 0) {
     console.error('\nNothing imported.');
     process.exit(1);
+  }
+
+  if (missingObjects > 0) {
+    console.error(
+      `\n${missingObjects} scenario(s) with a missing object were not imported — ` +
+      `no manifest_url is registered for them.`
+    );
+    process.exitCode = 1;
   }
 
   if (args.stageOnly) {

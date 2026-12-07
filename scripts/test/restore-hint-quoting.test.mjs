@@ -32,7 +32,9 @@ function refusal(name) {
 }
 
 /** The POSIX single-quoted token the hint must contain for an unsafe name. */
-const quoted = (name) => `'${name.replace(/'/g, "'\\''")}'`;
+const quoted = (name) => process.platform === 'win32' && !name.includes('"')
+  ? `"${name}"`
+  : `'${name.replace(/'/g, "'\\''")}'`;
 
 // ── DW-2.1: a name with spaces is quoted in both command lines ──
 test('restore hint: a name with spaces is quoted in both verify commands', () => {
