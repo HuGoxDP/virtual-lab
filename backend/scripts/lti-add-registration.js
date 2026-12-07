@@ -193,11 +193,19 @@ function replacementNotice(before, registration) {
   ]) {
     if (before[field] !== undefined && before[field] !== registration[field]) changed.push(dbName);
   }
-  if (missing.length === 0 && changed.length === 0 && oldIds.length === newIds.length) {
+  // Same ids as a set (lengths equal and none missing) may still be a DIFFERENT order,
+  // and the store keeps the order (main prints the read-back list) — that is a change.
+  const sameIds = missing.length === 0 && oldIds.length === newIds.length
+    && newIds.every(id => oldIds.includes(id));
+  const sameOrder = sameIds && oldIds.every((id, index) => id === newIds[index]);
+  if (sameOrder && changed.length === 0) {
     return ['Запис уже збережений без змін.\n'];
   }
   const lines = ['Запис для цього issuer і client_id вже існує і буде замінено.\n'];
   if (missing.length > 0) lines.push(`deployment_id, яких більше немає: ${missing.join(', ')}\n`);
+  if (sameIds && !sameOrder) {
+    lines.push(`змінено порядок deployment_id: ${oldIds.join(', ')} → ${newIds.join(', ')}\n`);
+  }
   for (const dbName of changed) lines.push(`змінено: ${dbName}\n`);
   return lines;
 }
