@@ -44,8 +44,29 @@ const ROLE_RANK = { author: 1, moderator: 2 };
 
 const BOOTSTRAP_LABEL = 'bootstrap';
 
-/** Read per request, so an unset token turns the bootstrap off without a restart in tests. */
-const bootstrapToken = () => process.env.ADMIN_TOKEN || '';
+/** The documented placeholder an operator must replace before deploying. */
+const BOOTSTRAP_PLACEHOLDER = 'change-me-before-deploying';
+
+/**
+ * Read per request, so an unset token turns the bootstrap off without a restart in tests.
+ * The placeholder is rejected outright: it is a public secret, and accepting it would hand
+ * moderator access to anyone who reads the deployment docs.
+ */
+const bootstrapToken = () => {
+  const token = process.env.ADMIN_TOKEN || '';
+  return token === BOOTSTRAP_PLACEHOLDER ? '' : token;
+};
+
+/**
+ * A start-up error when `ADMIN_TOKEN` still holds the documented placeholder: the bootstrap
+ * moderator is off, so name the variable and the fix in one message.
+ *
+ * @returns {string|null} the error, or null when there is nothing to say
+ */
+function bootstrapPlaceholderError() {
+  if ((process.env.ADMIN_TOKEN || '') !== BOOTSTRAP_PLACEHOLDER) return null;
+  return `[AUTH] ADMIN_TOKEN is the documented placeholder — refusing it: the bootstrap moderator is off. Set a real ADMIN_TOKEN before starting the API`;
+}
 
 /**
  * Whether a credential is accepted only over HTTPS (B6 phase 2).
@@ -246,6 +267,7 @@ function bootstrapTokenWarning() {
 
 module.exports = {
   bootstrapToken,
+  bootstrapPlaceholderError,
   httpsRequired,
   bootstrapTokenWarning,
   generateToken,

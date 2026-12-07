@@ -409,8 +409,9 @@ export class ViewerComponent implements AfterViewInit, OnDestroy {
     this.setState('running', 100, '');
     this.focusFrame();
 
-    // Only count a launch that actually reached a running scene.
-    void this.telemetry.startSession(this.scenarioId);
+    // Only count a launch that actually reached a running scene. A draft preview is a moderator's
+    // look at an unpublished version, not a student's launch, so it is not counted.
+    if (!this.draftHash) void this.telemetry.startSession(this.scenarioId);
 
     if (this.buildStampVisible()) void this.readEngineBuild(host, token);
   }
