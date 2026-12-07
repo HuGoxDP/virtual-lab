@@ -193,8 +193,7 @@ function replacementNotice(before, registration) {
   ]) {
     if (before[field] !== undefined && before[field] !== registration[field]) changed.push(dbName);
   }
-  // Same ids as a set (lengths equal and none missing) may still be a DIFFERENT order,
-  // and the store keeps the order (main prints the read-back list) — that is a change.
+  // Same ids in another order is still a change: the store keeps the order.
   const sameIds = missing.length === 0 && oldIds.length === newIds.length
     && newIds.every(id => oldIds.includes(id));
   const sameOrder = sameIds && oldIds.every((id, index) => id === newIds[index]);

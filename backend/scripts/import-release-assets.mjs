@@ -167,9 +167,7 @@ async function main() {
   const objects = new Map();
   const imported = [];
   const problems = [];
-  // Scenarios refused because one of their objects is missing. They are not
-  // staged (so no manifest_url is registered for them) and make the run exit
-  // non-zero even when the rest of the release imports fine.
+  // Scenarios refused for a missing object: not staged, run exits 1.
   let missingObjects = 0;
 
   for (const file of manifestFiles) {
@@ -260,9 +258,6 @@ async function main() {
       holder.url = store;
     }
 
-    // Do not stage (and so never register a manifest_url for) a manifest that
-    // still points at a missing object — the viewer would offer a scenario whose
-    // assets 404. The problem list above already names it.
     if (refused) continue;
 
     await writeFile(
@@ -302,8 +297,6 @@ async function main() {
     process.exit(1);
   }
 
-  // A missing object is a hard failure even when other scenarios imported: do
-  // not report success, but still let the good ones be staged/registered.
   if (missingObjects > 0) {
     console.error(
       `\n${missingObjects} scenario(s) with a missing object were not imported — ` +
